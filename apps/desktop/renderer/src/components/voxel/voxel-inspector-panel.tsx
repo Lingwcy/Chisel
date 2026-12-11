@@ -51,6 +51,8 @@ class ViewportErrorBoundary extends Component<
 
 function toolActivityLabel(toolName?: string): string {
   switch (toolName) {
+    case "voxel_module":
+      return t("inspector:voxelPanel.statusModule");
     case "voxel_materials":
       return t("inspector:voxelPanel.statusMaterials");
     case "voxel_undo":

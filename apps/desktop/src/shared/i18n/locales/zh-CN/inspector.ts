@@ -69,6 +69,7 @@ export default {
   "voxelPanel.title": "Minecraft 建筑视检",
   "voxelPanel.resetCamera": "重置视角",
   "voxelPanel.statusBuilding": "正在建造…",
+  "voxelPanel.statusModule": "正在构建模块…",
   "voxelPanel.statusMaterials": "正在挑选材质…",
   "voxelPanel.statusUndo": "正在撤销…",
   "voxelPanel.statusInspect": "正在检查场景…",

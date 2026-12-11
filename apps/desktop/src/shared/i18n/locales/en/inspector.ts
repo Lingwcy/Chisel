@@ -75,6 +75,7 @@ export default {
   "voxelPanel.title": "Minecraft Inspector",
   "voxelPanel.resetCamera": "Reset camera",
   "voxelPanel.statusBuilding": "Building…",
+  "voxelPanel.statusModule": "Building module…",
   "voxelPanel.statusMaterials": "Selecting materials…",
   "voxelPanel.statusUndo": "Undoing…",
   "voxelPanel.statusInspect": "Inspecting scene…",

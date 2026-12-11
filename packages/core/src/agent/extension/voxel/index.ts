@@ -33,8 +33,15 @@ export type { Axis3, Plane3, Point3, RepeatCallback, VoxelSandboxConfig } from "
 export { MaterialRegistry, MATERIAL_CATEGORIES, DEFAULT_MATERIAL_IDS, defaultMaterialRegistry } from "./materials.ts";
 export {
   VOXEL_EXECUTE_TOOL_NAME,
+  VOXEL_MODULE_TOOL_NAME,
   VOXEL_INSPECT_TOOL_NAME,
   VOXEL_UNDO_TOOL_NAME,
   VOXEL_MATERIALS_TOOL_NAME,
 } from "./tools.ts";
+export {
+  assembleSceneEntries,
+  compileVoxelModule,
+  normalizeModuleId,
+  transformModuleEntries,
+} from "./modules.ts";
 export type { VoxelToolsOptions } from "./tools.ts";

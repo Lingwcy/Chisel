@@ -59,18 +59,44 @@ export type VoxelSceneEntry = {
   state?: BlockState;
 };
 
+export type VoxelModuleRotation = 0 | 90 | 180 | 270;
+
+export type VoxelModuleTransform = {
+  offset: [number, number, number];
+  rotationY?: VoxelModuleRotation;
+};
+
+export type VoxelModule = {
+  id: string;
+  name: string;
+  description?: string;
+  script: string;
+  transform: VoxelModuleTransform;
+  voxelCount: number;
+  localBBox: BoundingBox;
+  worldBBox: BoundingBox;
+  updatedAt: number;
+};
+
 export type VoxelRevisionSnapshot = {
   revision: number;
   description: string;
   timestamp: number;
   voxelCount: number;
   entries: VoxelSceneEntry[];
+  baseEntries?: VoxelSceneEntry[];
+  modules?: Record<string, VoxelModule>;
+  moduleOrder?: string[];
 };
 
 export type VoxelSceneDocState = {
   revision: number;
   entries: VoxelSceneEntry[];
   history: VoxelRevisionSnapshot[];
+  baseEntries?: VoxelSceneEntry[];
+  modules?: Record<string, VoxelModule>;
+  moduleOrder?: string[];
+  moduleEntries?: Record<string, VoxelSceneEntry[]>;
   lastScript?: string;
   lastDescription?: string;
   updatedAt: number;
