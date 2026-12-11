@@ -11,7 +11,7 @@ import type { BrowserManager } from "./browser/manager.ts";
 export function applicationIconPath() {
   return resolve(
     app.getAppPath(),
-    process.env.ETA_WEB_URL ? "renderer/public/eta-icon.png" : "dist/ui/eta-icon.png",
+    process.env.ETA_WEB_URL ? "renderer/public/chisel-icon.png" : "dist/ui/chisel-icon.png",
   );
 }
 
@@ -47,7 +47,7 @@ export function createDesktopWindows(
       height: 800,
       minWidth: 640,
       minHeight: 480,
-      title: "Eta",
+      title: "Chisel",
       icon: applicationIconPath(),
       backgroundColor: colors.background,
       // Keep native window buttons in the renderer's 42px tab bar, without a second title bar.

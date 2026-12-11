@@ -1,11 +1,11 @@
 import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Box, ChevronDown, ChevronUp, Layers, RotateCcw } from "lucide-react";
+import { Box, ChevronDown, ChevronUp, Eye, Layers, RotateCcw } from "lucide-react";
 import type { VoxelSceneSnapshot, VoxelSceneSummary } from "@eta/core/shared/voxel";
 import { InspectorToolbar } from "@/components/inspector/inspector-tabs";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
-import { VoxelViewport } from "./voxel-viewport";
+import { VoxelViewport, type VoxelCameraMode } from "./voxel-viewport";
 
 export interface VoxelInspectorPanelProps {
   threadId?: string;
@@ -74,6 +74,9 @@ export function VoxelInspectorPanel({
   const [selectedElement, setSelectedElement] = useState<string | null>(null);
   const [elementsExpanded, setElementsExpanded] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
+  const [cameraMode, setCameraMode] = useState<VoxelCameraMode>("orbit");
+  const [flying, setFlying] = useState(true);
+  const [pointerLocked, setPointerLocked] = useState(false);
   const [loaded, setLoaded] = useState<{ threadId: string; scene: VoxelSceneSnapshot } | null>(
     null,
   );
@@ -82,7 +85,6 @@ export function VoxelInspectorPanel({
   const summaryUpdatedAt = summary?.updatedAt ?? 0;
   const summaryVoxelCount = summary?.voxelCount ?? 0;
 
-  // Fetch full voxel geometry ONLY when the durable scene revision/timestamp actually changes.
   useEffect(() => {
     if (!threadId || (summaryRevision === 0 && summaryVoxelCount === 0)) {
       setLoaded((current) => (current?.threadId === threadId ? null : current));
@@ -151,15 +153,37 @@ export function VoxelInspectorPanel({
           )}
         </div>
         {entries.length > 0 && (
-          <Button
-            variant="ghost-muted"
-            size="icon-xs"
-            aria-label={t("inspector:voxelPanel.resetCamera")}
-            title={t("inspector:voxelPanel.resetCamera")}
-            onClick={() => setResetSignal((n) => n + 1)}
-          >
-            <RotateCcw className="size-3.5" aria-hidden="true" />
-          </Button>
+          <div className="flex items-center gap-0.5">
+            <Button
+              variant="ghost-muted"
+              size="compact"
+              selected={cameraMode === "fp"}
+              aria-pressed={cameraMode === "fp"}
+              aria-label={t("inspector:voxelPanel.modeFirstPerson")}
+              title={
+                cameraMode === "fp"
+                  ? t("inspector:voxelPanel.modeOrbit")
+                  : t("inspector:voxelPanel.modeFirstPerson")
+              }
+              onClick={() => setCameraMode((m) => (m === "fp" ? "orbit" : "fp"))}
+            >
+              <Eye className="size-3.5" aria-hidden="true" />
+              <span>
+                {cameraMode === "fp"
+                  ? t("inspector:voxelPanel.modeFirstPerson")
+                  : t("inspector:voxelPanel.modeOrbit")}
+              </span>
+            </Button>
+            <Button
+              variant="ghost-muted"
+              size="icon-xs"
+              aria-label={t("inspector:voxelPanel.resetCamera")}
+              title={t("inspector:voxelPanel.resetCamera")}
+              onClick={() => setResetSignal((n) => n + 1)}
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+            </Button>
+          </div>
         )}
       </InspectorToolbar>
 
@@ -172,6 +196,10 @@ export function VoxelInspectorPanel({
                 worldBBox={worldBBox}
                 selectedElement={activeSelectedElement}
                 resetSignal={resetSignal}
+                mode={cameraMode}
+                flying={flying}
+                onFlyingChange={setFlying}
+                onPointerLockChange={setPointerLocked}
               />
             </ViewportErrorBoundary>
             <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
@@ -188,9 +216,26 @@ export function VoxelInspectorPanel({
                   {t("inspector:voxelPanel.materialCount", { count: uniqueMaterials })}
                 </span>
               )}
+              {cameraMode === "fp" && (
+                <div className="pointer-events-auto">
+                  <Button
+                    variant="outline"
+                    size="compact"
+                    onClick={() => setFlying((f) => !f)}
+                  >
+                    {flying
+                      ? t("inspector:voxelPanel.flyMode")
+                      : t("inspector:voxelPanel.walkMode")}
+                  </Button>
+                </div>
+              )}
             </div>
-            <div className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md border border-border/60 bg-panel/75 px-2 py-0.5 text-[11px] text-subtle backdrop-blur-xs">
-              {t("inspector:voxelPanel.controlsHint")}
+            <div className="pointer-events-none absolute right-2.5 bottom-2.5 max-w-[75%] truncate rounded-md border border-border/60 bg-panel/75 px-2 py-0.5 text-[11px] text-subtle backdrop-blur-xs">
+              {cameraMode === "fp"
+                ? pointerLocked
+                  ? t("inspector:voxelPanel.fpLockedHint")
+                  : t("inspector:voxelPanel.fpClickHint")
+                : t("inspector:voxelPanel.controlsHint")}
             </div>
           </>
         ) : (

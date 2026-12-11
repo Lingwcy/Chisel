@@ -17,8 +17,8 @@ if (signedRelease) {
 
 /** @type {import("electron-builder").Configuration} */
 module.exports = {
-  appId: "app.eta.desktop",
-  productName: "Eta",
+  appId: "app.chisel.desktop",
+  productName: "Chisel",
   directories: {
     app: "dist/package",
     output: "dist/release",
@@ -31,11 +31,11 @@ module.exports = {
   beforeBuild: async () => false,
   forceCodeSigning: signedRelease,
   // Writes app-update.yml into the app and platform update feeds next to the installers.
-  publish: { provider: "github", owner: "Lingwcy", repo: "eta" },
+  publish: { provider: "github", owner: "MeowTownDev", repo: "eta-voxel" },
   mac: {
-    artifactName: "Eta-${version}-mac-${arch}.${ext}",
+    artifactName: "Chisel-${version}-mac-${arch}.${ext}",
     category: "public.app-category.developer-tools",
-    icon: "resources/eta.icns",
+    icon: "resources/chisel.icns",
     // Squirrel.Mac installs updates from the zip; the dmg stays the first-install download.
     target: ["dmg", "zip"],
     hardenedRuntime: signedRelease,
@@ -47,8 +47,8 @@ module.exports = {
     ],
   },
   win: {
-    artifactName: "Eta-${version}-win-${arch}.${ext}",
-    icon: "resources/eta.ico",
+    artifactName: "Chisel-${version}-win-${arch}.${ext}",
+    icon: "resources/chisel.ico",
     target: "nsis",
   },
   nsis: {
@@ -58,7 +58,7 @@ module.exports = {
     deleteAppDataOnUninstall: false,
   },
   dmg: {
-    title: "Eta ${version}",
+    title: "Chisel ${version}",
     // Updates install from the zip; keep the dmg out of latest-mac.yml and skip its blockmap.
     writeUpdateInfo: false,
     contents: [

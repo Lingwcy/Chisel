@@ -1,24 +1,54 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BoundingBox, VoxelSceneEntry } from "@eta/core/shared/voxel";
 import { resolveBlockVisual } from "./block-colors";
 import { BlockTextureAtlas, getFaceTint, resolveBlockTextureSpec } from "./block-textures";
+
+export type VoxelCameraMode = "orbit" | "fp";
 
 export interface VoxelViewportProps {
   entries: readonly VoxelSceneEntry[];
   worldBBox: BoundingBox;
   selectedElement?: string | null;
   resetSignal: number;
+  mode: VoxelCameraMode;
+  flying: boolean;
+  onFlyingChange?: (flying: boolean) => void;
+  onPointerLockChange?: (locked: boolean) => void;
 }
 
-interface CameraState {
+interface OrbitCameraState {
   yaw: number;
   pitch: number;
   distance: number;
   target: [number, number, number];
 }
 
+interface FirstPersonState {
+  /** Feet position in world block coordinates. Eye is at y + EYE_HEIGHT. */
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** Yaw in radians: 0 looks toward -Z, +PI/2 looks toward -X (standard right-handed). */
+  yaw: number;
+  pitch: number;
+  grounded: boolean;
+  speedMultiplier: number;
+}
+
 const DEFAULT_YAW = 0.72;
 const DEFAULT_PITCH = 0.46;
+
+const EYE_HEIGHT = 1.62;
+const PLAYER_HEIGHT = 1.8;
+const PLAYER_RADIUS = 0.3;
+const WALK_SPEED = 5.4;
+const FLY_SPEED = 14.0;
+const SPRINT_MULTIPLIER = 2.1;
+const GRAVITY = 28.0;
+const JUMP_VELOCITY = 9.2;
 
 const PACK_OFFSET = 16384;
 const PACK_STRIDE = 32768;
@@ -29,6 +59,61 @@ const INSTANCE_FLOATS = 11;
 
 function packCoord(x: number, y: number, z: number): number {
   return ((x + PACK_OFFSET) * PACK_STRIDE + (y + PACK_OFFSET)) * PACK_STRIDE + (z + PACK_OFFSET);
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function createFirstPersonSpawn(bbox: BoundingBox): FirstPersonState {
+  const cx = (bbox.min[0] + bbox.max[0] + 1) * 0.5;
+  const cz = (bbox.min[2] + bbox.max[2] + 1) * 0.5;
+  const spanZ = Math.max(8, bbox.max[2] - bbox.min[2] + 1);
+  const spawnX = cx;
+  const spawnY = bbox.min[1] + 2.5;
+  const spawnZ = bbox.max[2] + Math.min(18, Math.max(6, spanZ * 0.22));
+  const lookY = bbox.min[1] + Math.min(8, Math.max(3, (bbox.max[1] - bbox.min[1]) * 0.35));
+  const dx = cx - spawnX;
+  const dy = lookY - (spawnY + EYE_HEIGHT);
+  const dz = cz - spawnZ;
+  const horiz = Math.hypot(dx, dz) || 1;
+  return {
+    x: spawnX,
+    y: spawnY,
+    z: spawnZ,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    yaw: Math.atan2(-dx, -dz),
+    pitch: Math.max(-1.2, Math.min(1.2, Math.atan2(dy, horiz))),
+    grounded: false,
+    speedMultiplier: 1,
+  };
+}
+
+function collidesWithSolids(
+  solids: ReadonlySet<number>,
+  x: number,
+  y: number,
+  z: number,
+): boolean {
+  const minX = Math.floor(x - PLAYER_RADIUS);
+  const maxX = Math.floor(x + PLAYER_RADIUS);
+  const minY = Math.floor(y);
+  const maxY = Math.floor(y + PLAYER_HEIGHT - 0.01);
+  const minZ = Math.floor(z - PLAYER_RADIUS);
+  const maxZ = Math.floor(z + PLAYER_RADIUS);
+
+  for (let bx = minX; bx <= maxX; bx++) {
+    for (let by = minY; by <= maxY; by++) {
+      for (let bz = minZ; bz <= maxZ; bz++) {
+        if (solids.has(packCoord(bx, by, bz))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 const CUBE_VERTEX_SHADER = `#version 300 es
@@ -80,13 +165,11 @@ out vec4 fragColor;
 void main() {
   vec3 n = normalize(vNormal);
   float layer = n.y > 0.5 ? vTexLayers.x : (n.y < -0.5 ? vTexLayers.z : vTexLayers.y);
-  // Flip V on side faces so HTML canvas/PNG top-down coordinates align right-side up.
   vec2 sampleUv = abs(n.y) > 0.5 ? vUv : vec2(vUv.x, 1.0 - vUv.y);
   vec4 texel = texture(uTextures, vec3(sampleUv, layer));
 
   if (texel.a < 0.1) discard;
 
-  // For grass_block_side, keep dirt brown while tinting top face green.
   vec3 tint = vColor.rgb;
   if (layer > 0.5 && n.y <= 0.5 && vTexLayers.x != vTexLayers.y) {
     tint = vec3(1.0);
@@ -98,7 +181,6 @@ void main() {
   float fill = max(dot(n, uFillDir), 0.0);
   float topBoost = n.y > 0.5 ? 1.06 : (n.y < -0.5 ? 0.68 : 0.92);
 
-  // Apply subtle synthetic seam only when falling back to untextured layer 0.
   float edgeShade = 1.0;
   if (layer < 0.5) {
     float edge = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
@@ -258,7 +340,7 @@ function createGridVertices(bbox: BoundingBox): Float32Array {
   return new Float32Array(coords);
 }
 
-function fitCameraToBBox(bbox: BoundingBox): CameraState {
+function fitCameraToBBox(bbox: BoundingBox): OrbitCameraState {
   const dx = Math.max(1, bbox.max[0] - bbox.min[0] + 1);
   const dy = Math.max(1, bbox.max[1] - bbox.min[1] + 1);
   const dz = Math.max(1, bbox.max[2] - bbox.min[2] + 1);
@@ -403,23 +485,30 @@ function isSurrounded(set: ReadonlySet<number>, x: number, y: number, z: number)
   );
 }
 
-/**
- * Pack visible voxel instances with 6-neighbor opaque occlusion culling
- * and vanilla Minecraft texture atlas layer lookup.
- */
 function packInstances(
   entries: readonly VoxelSceneEntry[],
   atlas: BlockTextureAtlas,
   selectedElement?: string | null,
-): { opaque: Float32Array; opaqueCount: number; translucent: Float32Array; translucentCount: number } {
+): {
+  opaque: Float32Array;
+  opaqueCount: number;
+  translucent: Float32Array;
+  translucentCount: number;
+  solids: Set<number>;
+} {
   const opaqueSet = new Set<number>();
+  const solids = new Set<number>();
   const allSolidSet = selectedElement ? new Set<number>() : null;
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const visual = resolveBlockVisual(entry.type);
-    if (visual.alpha < 0.99) continue;
     const key = packCoord(entry.x, entry.y, entry.z);
+    // Water and air-like blocks are pass-through in walk collision; solid blocks collide.
+    if (entry.type !== "water" && entry.type !== "lava") {
+      solids.add(key);
+    }
+    if (visual.alpha < 0.99) continue;
     if (allSolidSet) allSolidSet.add(key);
     if (!selectedElement || entry.element === selectedElement) {
       opaqueSet.add(key);
@@ -496,13 +585,13 @@ function packInstances(
     }
   }
 
-  return { opaque, opaqueCount, translucent, translucentCount };
+  return { opaque, opaqueCount, translucent, translucentCount, solids };
 }
 
 function render2DFallback(
   canvas: HTMLCanvasElement,
   entries: readonly VoxelSceneEntry[],
-  camera: CameraState,
+  camera: OrbitCameraState,
   selectedElement?: string | null,
 ) {
   const ctx = canvas.getContext("2d");
@@ -549,19 +638,38 @@ export function VoxelViewport({
   worldBBox,
   selectedElement,
   resetSignal,
+  mode,
+  flying,
+  onFlyingChange,
+  onPointerLockChange,
 }: VoxelViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const cameraRef = useRef<CameraState>(fitCameraToBBox(worldBBox));
+  const coordsRef = useRef<HTMLSpanElement | null>(null);
+  const cameraRef = useRef<OrbitCameraState>(fitCameraToBBox(worldBBox));
+  const fpRef = useRef<FirstPersonState>(createFirstPersonSpawn(worldBBox));
+  const solidsRef = useRef<Set<number>>(new Set());
+  const keysRef = useRef<Set<string>>(new Set());
+  const lastSpaceTapRef = useRef(0);
   const userMovedRef = useRef(false);
+  const fpInitializedRef = useRef(false);
   const entriesRef = useRef(entries);
   const selectedRef = useRef(selectedElement);
   const bboxRef = useRef(worldBBox);
+  const modeRef = useRef(mode);
+  const flyingRef = useRef(flying);
+  const onFlyingChangeRef = useRef(onFlyingChange);
+  const onPointerLockChangeRef = useRef(onPointerLockChange);
   const requestRenderRef = useRef<() => void>(() => {});
   const uploadDataRef = useRef<() => void>(() => {});
+  const [pointerLocked, setPointerLocked] = useState(false);
 
   entriesRef.current = entries;
   selectedRef.current = selectedElement;
   bboxRef.current = worldBBox;
+  modeRef.current = mode;
+  flyingRef.current = flying;
+  onFlyingChangeRef.current = onFlyingChange;
+  onPointerLockChangeRef.current = onPointerLockChange;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -577,6 +685,130 @@ export function VoxelViewport({
     let rafId: number | null = null;
     let textureUploadTimer: number | null = null;
     let contextLost = false;
+    let lastFrameTime = 0;
+
+    const updateCoordsDom = () => {
+      const el = coordsRef.current;
+      if (!el || modeRef.current !== "fp") return;
+      const fp = fpRef.current;
+      const text = `${Math.floor(fp.x)}, ${Math.floor(fp.y)}, ${Math.floor(fp.z)}`;
+      if (el.textContent !== text) el.textContent = text;
+    };
+
+    const stepFirstPerson = (dt: number): boolean => {
+      const fp = fpRef.current;
+      const keys = keysRef.current;
+      const isFlying = flyingRef.current;
+
+      const forwardInput =
+        (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) -
+        (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+      const strafeInput =
+        (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) -
+        (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+      const upInput = keys.has("Space") ? 1 : 0;
+      const downInput = keys.has("ShiftLeft") || keys.has("ShiftRight") ? 1 : 0;
+      const sprint = keys.has("ControlLeft") || keys.has("ControlRight");
+
+      const sinY = Math.sin(fp.yaw);
+      const cosY = Math.cos(fp.yaw);
+      // Forward vector on XZ plane: (-sinY, -cosY), Right vector: (cosY, -sinY)
+      let wishX = -sinY * forwardInput + cosY * strafeInput;
+      let wishZ = -cosY * forwardInput - sinY * strafeInput;
+      const wishLen = Math.hypot(wishX, wishZ);
+      if (wishLen > 1e-4) {
+        wishX /= wishLen;
+        wishZ /= wishLen;
+      }
+
+      const speed =
+        (isFlying ? FLY_SPEED : WALK_SPEED) *
+        (sprint ? SPRINT_MULTIPLIER : 1) *
+        (isFlying ? fp.speedMultiplier : 1);
+
+      if (isFlying) {
+        const targetVx = wishX * speed;
+        const targetVz = wishZ * speed;
+        const targetVy = (upInput - downInput) * speed * 0.85;
+        const blend = Math.min(1, dt * 14);
+        fp.vx += (targetVx - fp.vx) * blend;
+        fp.vy += (targetVy - fp.vy) * blend;
+        fp.vz += (targetVz - fp.vz) * blend;
+
+        fp.x += fp.vx * dt;
+        fp.y += fp.vy * dt;
+        fp.z += fp.vz * dt;
+        fp.grounded = false;
+
+        if (Math.abs(fp.vx) < 0.02) fp.vx = 0;
+        if (Math.abs(fp.vy) < 0.02) fp.vy = 0;
+        if (Math.abs(fp.vz) < 0.02) fp.vz = 0;
+      } else {
+        const solids = solidsRef.current;
+        const targetVx = wishX * speed;
+        const targetVz = wishZ * speed;
+        const accel = fp.grounded ? 18 : 6;
+        const blend = Math.min(1, dt * accel);
+        fp.vx += (targetVx - fp.vx) * blend;
+        fp.vz += (targetVz - fp.vz) * blend;
+
+        if (upInput && fp.grounded) {
+          fp.vy = JUMP_VELOCITY;
+          fp.grounded = false;
+        }
+        fp.vy -= GRAVITY * dt;
+        if (fp.vy < -40) fp.vy = -40;
+
+        // Axis-separated voxel collision (X, Z, Y)
+        const nextX = fp.x + fp.vx * dt;
+        if (!collidesWithSolids(solids, nextX, fp.y, fp.z)) {
+          fp.x = nextX;
+        } else {
+          fp.vx = 0;
+        }
+
+        const nextZ = fp.z + fp.vz * dt;
+        if (!collidesWithSolids(solids, fp.x, fp.y, nextZ)) {
+          fp.z = nextZ;
+        } else {
+          fp.vz = 0;
+        }
+
+        const nextY = fp.y + fp.vy * dt;
+        if (!collidesWithSolids(solids, fp.x, nextY, fp.z)) {
+          fp.y = nextY;
+          fp.grounded = false;
+        } else {
+          if (fp.vy < 0) {
+            fp.y = Math.floor(fp.y) + 0.001;
+            fp.grounded = true;
+          }
+          fp.vy = 0;
+        }
+
+        // Catch player automatically in fly mode if falling far below world floor.
+        if (fp.y < bboxRef.current.min[1] - 12) {
+          fp.y = bboxRef.current.min[1] + 2;
+          fp.vy = 0;
+          flyingRef.current = true;
+          onFlyingChangeRef.current?.(true);
+        }
+
+        if (Math.abs(fp.vx) < 0.02) fp.vx = 0;
+        if (Math.abs(fp.vz) < 0.02) fp.vz = 0;
+      }
+
+      updateCoordsDom();
+
+      const hasInput =
+        forwardInput !== 0 || strafeInput !== 0 || upInput !== 0 || downInput !== 0;
+      const isMoving =
+        Math.abs(fp.vx) > 0.02 ||
+        Math.abs(fp.vy) > 0.02 ||
+        Math.abs(fp.vz) > 0.02 ||
+        (!isFlying && !fp.grounded);
+      return hasInput || isMoving;
+    };
 
     if (!gl) {
       const renderFallback = () => {
@@ -681,7 +913,6 @@ export function VoxelViewport({
     let translucentCount = 0;
     let gridVertexCount = 0;
 
-    // Coalesce async PNG texture completions into a single re-pack/re-upload pass.
     const scheduleTextureReupload = () => {
       if (textureUploadTimer !== null) return;
       textureUploadTimer = window.setTimeout(() => {
@@ -692,9 +923,18 @@ export function VoxelViewport({
 
     const atlas = new BlockTextureAtlas(gl, scheduleTextureReupload);
 
-    const renderFrame = () => {
+    const renderFrame = (now: number) => {
       rafId = null;
       if (contextLost || gl.isContextLost()) return;
+
+      const dt = lastFrameTime > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000)) : 0.016;
+      lastFrameTime = now;
+
+      let keepRunning = false;
+      if (modeRef.current === "fp") {
+        keepRunning = stepFirstPerson(dt);
+      }
+
       const w = canvas.width;
       const h = canvas.height;
       if (w === 0 || h === 0) return;
@@ -706,16 +946,31 @@ export function VoxelViewport({
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
 
-      const cam = cameraRef.current;
-      const cosP = Math.cos(cam.pitch);
-      const eye: [number, number, number] = [
-        cam.target[0] + cam.distance * cosP * Math.sin(cam.yaw),
-        cam.target[1] + cam.distance * Math.sin(cam.pitch),
-        cam.target[2] + cam.distance * cosP * Math.cos(cam.yaw),
-      ];
-      const proj = perspective((42 * Math.PI) / 180, w / h, 0.2, Math.max(500, cam.distance * 8));
-      const view = lookAt(eye, cam.target);
-      const viewProj = multiplyMat4(proj, view);
+      let viewProj: Float32Array;
+      if (modeRef.current === "fp") {
+        const fp = fpRef.current;
+        const eye: [number, number, number] = [fp.x, fp.y + EYE_HEIGHT, fp.z];
+        const cosP = Math.cos(fp.pitch);
+        const target: [number, number, number] = [
+          eye[0] - Math.sin(fp.yaw) * cosP,
+          eye[1] + Math.sin(fp.pitch),
+          eye[2] - Math.cos(fp.yaw) * cosP,
+        ];
+        const proj = perspective((68 * Math.PI) / 180, w / h, 0.12, 600);
+        const view = lookAt(eye, target);
+        viewProj = multiplyMat4(proj, view);
+      } else {
+        const cam = cameraRef.current;
+        const cosP = Math.cos(cam.pitch);
+        const eye: [number, number, number] = [
+          cam.target[0] + cam.distance * cosP * Math.sin(cam.yaw),
+          cam.target[1] + cam.distance * Math.sin(cam.pitch),
+          cam.target[2] + cam.distance * cosP * Math.cos(cam.yaw),
+        ];
+        const proj = perspective((42 * Math.PI) / 180, w / h, 0.2, Math.max(500, cam.distance * 8));
+        const view = lookAt(eye, cam.target);
+        viewProj = multiplyMat4(proj, view);
+      }
 
       const isDark = document.documentElement.classList.contains("dark");
 
@@ -764,6 +1019,12 @@ export function VoxelViewport({
       }
 
       gl.bindVertexArray(null);
+
+      if (keepRunning) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      } else {
+        lastFrameTime = 0;
+      }
     };
 
     const scheduleRender = () => {
@@ -776,6 +1037,7 @@ export function VoxelViewport({
       const packed = packInstances(entriesRef.current, atlas, selectedRef.current);
       opaqueCount = packed.opaqueCount;
       translucentCount = packed.translucentCount;
+      solidsRef.current = packed.solids;
       gl.bindBuffer(gl.ARRAY_BUFFER, opaqueBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, packed.opaque, gl.DYNAMIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, translucentBuffer);
@@ -807,6 +1069,75 @@ export function VoxelViewport({
     canvas.addEventListener("webglcontextlost", onContextLost);
     canvas.addEventListener("webglcontextrestored", onContextRestored);
 
+    const onPointerLockChangeDom = () => {
+      const locked = document.pointerLockElement === canvas;
+      setPointerLocked(locked);
+      onPointerLockChangeRef.current?.(locked);
+      if (!locked) {
+        keysRef.current.clear();
+      }
+    };
+    const onMouseMove = (event: MouseEvent) => {
+      if (modeRef.current !== "fp" || document.pointerLockElement !== canvas) return;
+      const fp = fpRef.current;
+      fp.yaw -= event.movementX * 0.0024;
+      fp.pitch = Math.max(-1.52, Math.min(1.52, fp.pitch - event.movementY * 0.0024));
+      scheduleRender();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (modeRef.current !== "fp") return;
+      if (isEditableElement(event.target)) return;
+      const isActive = document.pointerLockElement === canvas || document.activeElement === canvas;
+      if (!isActive) return;
+
+      const code = event.code;
+      if (
+        code === "KeyW" ||
+        code === "KeyA" ||
+        code === "KeyS" ||
+        code === "KeyD" ||
+        code === "ArrowUp" ||
+        code === "ArrowDown" ||
+        code === "ArrowLeft" ||
+        code === "ArrowRight" ||
+        code === "Space" ||
+        code === "ShiftLeft" ||
+        code === "ShiftRight" ||
+        code === "ControlLeft" ||
+        code === "ControlRight"
+      ) {
+        event.preventDefault();
+        if (code === "Space" && !event.repeat) {
+          const now = performance.now();
+          if (now - lastSpaceTapRef.current < 300) {
+            const nextFlying = !flyingRef.current;
+            flyingRef.current = nextFlying;
+            fpRef.current.vy = 0;
+            onFlyingChangeRef.current?.(nextFlying);
+            lastSpaceTapRef.current = 0;
+          } else {
+            lastSpaceTapRef.current = now;
+          }
+        }
+        keysRef.current.add(code);
+        scheduleRender();
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (keysRef.current.delete(event.code)) {
+        scheduleRender();
+      }
+    };
+    const onBlur = () => {
+      keysRef.current.clear();
+    };
+
+    document.addEventListener("pointerlockchange", onPointerLockChangeDom);
+    document.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
@@ -830,8 +1161,16 @@ export function VoxelViewport({
     });
 
     return () => {
+      if (document.pointerLockElement === canvas) {
+        document.exitPointerLock?.();
+      }
       canvas.removeEventListener("webglcontextlost", onContextLost);
       canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      document.removeEventListener("pointerlockchange", onPointerLockChangeDom);
+      document.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
       observer.disconnect();
       themeObserver.disconnect();
       if (rafId !== null) window.cancelAnimationFrame(rafId);
@@ -853,80 +1192,187 @@ export function VoxelViewport({
     if (!userMovedRef.current && entries.length > 0) {
       cameraRef.current = fitCameraToBBox(worldBBox);
     }
+    if (!fpInitializedRef.current && entries.length > 0) {
+      fpRef.current = createFirstPersonSpawn(worldBBox);
+      fpInitializedRef.current = true;
+    }
     uploadDataRef.current();
   }, [entries, worldBBox, selectedElement]);
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (mode === "fp") {
+      if (!fpInitializedRef.current) {
+        fpRef.current = createFirstPersonSpawn(bboxRef.current);
+        fpInitializedRef.current = true;
+      }
+      canvas?.focus();
+    } else {
+      keysRef.current.clear();
+      if (canvas && document.pointerLockElement === canvas) {
+        document.exitPointerLock?.();
+      }
+    }
+    requestRenderRef.current();
+  }, [mode]);
+
+  useEffect(() => {
+    if (mode === "fp") {
+      fpRef.current.vy = 0;
+      requestRenderRef.current();
+    }
+  }, [flying, mode]);
+
+  useEffect(() => {
     if (resetSignal === 0) return;
-    userMovedRef.current = false;
-    cameraRef.current = fitCameraToBBox(bboxRef.current);
+    if (modeRef.current === "fp") {
+      fpRef.current = createFirstPersonSpawn(bboxRef.current);
+      if (coordsRef.current) {
+        const fp = fpRef.current;
+        coordsRef.current.textContent = `${Math.floor(fp.x)}, ${Math.floor(fp.y)}, ${Math.floor(fp.z)}`;
+      }
+    } else {
+      userMovedRef.current = false;
+      cameraRef.current = fitCameraToBBox(bboxRef.current);
+    }
     requestRenderRef.current();
   }, [resetSignal]);
 
   const dragRef = useRef<{
     pointerId: number;
-    mode: "orbit" | "pan";
+    mode: "orbit" | "pan" | "fp-look";
     x: number;
     y: number;
+    moved: boolean;
   } | null>(null);
 
   return (
-    <canvas
-      ref={canvasRef}
-      className="h-full w-full cursor-grab touch-none select-none active:cursor-grabbing"
-      onContextMenu={(event) => event.preventDefault()}
-      onDoubleClick={() => {
-        userMovedRef.current = false;
-        cameraRef.current = fitCameraToBBox(bboxRef.current);
-        requestRenderRef.current();
-      }}
-      onPointerDown={(event) => {
-        event.currentTarget.setPointerCapture(event.pointerId);
-        dragRef.current = {
-          pointerId: event.pointerId,
-          mode: event.button === 2 || event.shiftKey ? "pan" : "orbit",
-          x: event.clientX,
-          y: event.clientY,
-        };
-      }}
-      onPointerMove={(event) => {
-        const drag = dragRef.current;
-        if (!drag || drag.pointerId !== event.pointerId) return;
-        const dx = event.clientX - drag.x;
-        const dy = event.clientY - drag.y;
-        drag.x = event.clientX;
-        drag.y = event.clientY;
-        userMovedRef.current = true;
-        const cam = cameraRef.current;
-        if (drag.mode === "orbit") {
-          cam.yaw -= dx * 0.008;
-          cam.pitch = Math.max(-1.42, Math.min(1.48, cam.pitch + dy * 0.008));
-        } else {
-          const panScale = cam.distance * 0.0018;
-          const rightX = Math.cos(cam.yaw);
-          const rightZ = -Math.sin(cam.yaw);
-          cam.target[0] -= rightX * dx * panScale;
-          cam.target[2] -= rightZ * dx * panScale;
-          cam.target[1] += dy * panScale;
-        }
-        requestRenderRef.current();
-      }}
-      onPointerUp={(event) => {
-        if (dragRef.current?.pointerId === event.pointerId) {
+    <div className="relative h-full w-full">
+      <canvas
+        ref={canvasRef}
+        tabIndex={0}
+        className="h-full w-full cursor-grab touch-none select-none outline-none active:cursor-grabbing"
+        onContextMenu={(event) => event.preventDefault()}
+        onDoubleClick={() => {
+          if (modeRef.current === "fp") return;
+          userMovedRef.current = false;
+          cameraRef.current = fitCameraToBBox(bboxRef.current);
+          requestRenderRef.current();
+        }}
+        onPointerDown={(event) => {
+          event.currentTarget.focus();
+          if (modeRef.current === "fp") {
+            if (document.pointerLockElement === event.currentTarget) return;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            dragRef.current = {
+              pointerId: event.pointerId,
+              mode: "fp-look",
+              x: event.clientX,
+              y: event.clientY,
+              moved: false,
+            };
+            return;
+          }
+          event.currentTarget.setPointerCapture(event.pointerId);
+          dragRef.current = {
+            pointerId: event.pointerId,
+            mode: event.button === 2 || event.shiftKey ? "pan" : "orbit",
+            x: event.clientX,
+            y: event.clientY,
+            moved: false,
+          };
+        }}
+        onPointerMove={(event) => {
+          const drag = dragRef.current;
+          if (!drag || drag.pointerId !== event.pointerId) return;
+          const dx = event.clientX - drag.x;
+          const dy = event.clientY - drag.y;
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) drag.moved = true;
+          drag.x = event.clientX;
+          drag.y = event.clientY;
+
+          if (drag.mode === "fp-look") {
+            const fp = fpRef.current;
+            fp.yaw -= dx * 0.005;
+            fp.pitch = Math.max(-1.52, Math.min(1.52, fp.pitch - dy * 0.005));
+            requestRenderRef.current();
+            return;
+          }
+
+          userMovedRef.current = true;
+          const cam = cameraRef.current;
+          if (drag.mode === "orbit") {
+            cam.yaw -= dx * 0.008;
+            cam.pitch = Math.max(-1.42, Math.min(1.48, cam.pitch + dy * 0.008));
+          } else {
+            const panScale = cam.distance * 0.0018;
+            const rightX = Math.cos(cam.yaw);
+            const rightZ = -Math.sin(cam.yaw);
+            cam.target[0] -= rightX * dx * panScale;
+            cam.target[2] -= rightZ * dx * panScale;
+            cam.target[1] += dy * panScale;
+          }
+          requestRenderRef.current();
+        }}
+        onPointerUp={(event) => {
+          const drag = dragRef.current;
+          if (drag?.pointerId === event.pointerId) {
+            dragRef.current = null;
+            // Clean click (without drag) in first-person mode requests pointer lock for full 360 look.
+            if (
+              modeRef.current === "fp" &&
+              !drag.moved &&
+              event.button === 0 &&
+              document.pointerLockElement !== event.currentTarget
+            ) {
+              try {
+                const promise = event.currentTarget.requestPointerLock?.() as unknown as
+                  | Promise<void>
+                  | undefined;
+                void promise?.catch?.(() => {});
+              } catch {}
+            }
+          }
+        }}
+        onPointerCancel={() => {
           dragRef.current = null;
-        }
-      }}
-      onPointerCancel={() => {
-        dragRef.current = null;
-      }}
-      onWheel={(event) => {
-        event.preventDefault();
-        userMovedRef.current = true;
-        const cam = cameraRef.current;
-        const factor = Math.exp(event.deltaY * 0.0012);
-        cam.distance = Math.max(3, Math.min(320, cam.distance * factor));
-        requestRenderRef.current();
-      }}
-    />
+        }}
+        onWheel={(event) => {
+          event.preventDefault();
+          if (modeRef.current === "fp") {
+            const fp = fpRef.current;
+            const factor = Math.exp(-event.deltaY * 0.001);
+            fp.speedMultiplier = Math.max(0.35, Math.min(4.0, fp.speedMultiplier * factor));
+            return;
+          }
+          userMovedRef.current = true;
+          const cam = cameraRef.current;
+          const factor = Math.exp(event.deltaY * 0.0012);
+          cam.distance = Math.max(3, Math.min(320, cam.distance * factor));
+          requestRenderRef.current();
+        }}
+      />
+      {mode === "fp" && (
+        <>
+          {pointerLocked && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center"
+            >
+              <span className="relative block size-4 opacity-80">
+                <span className="absolute top-1/2 left-0 h-0.5 w-full -translate-y-1/2 bg-white shadow-[0_0_2px_rgba(0,0,0,0.85)]" />
+                <span className="absolute top-0 left-1/2 h-full w-0.5 -translate-x-1/2 bg-white shadow-[0_0_2px_rgba(0,0,0,0.85)]" />
+              </span>
+            </div>
+          )}
+          <span
+            ref={coordsRef}
+            className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-md border border-border/60 bg-panel/75 px-2 py-0.5 font-mono text-[11px] text-subtle backdrop-blur-xs"
+          >
+            {`${Math.floor(fpRef.current.x)}, ${Math.floor(fpRef.current.y)}, ${Math.floor(fpRef.current.z)}`}
+          </span>
+        </>
+      )}
+    </div>
   );
 }

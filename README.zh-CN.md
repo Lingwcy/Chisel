@@ -1,59 +1,71 @@
 <p align="center">
-  <img src="apps/desktop/renderer/public/eta-icon.png" width="96" height="96" alt="Eta 标志" />
+  <img src="apps/desktop/renderer/public/chisel-icon.png" width="96" height="96" alt="Chisel 标志" />
 </p>
-<h1 align="center">Eta</h1>
-<p align="center">
-  <a href="https://github.com/Lingwcy/eta/stargazers"><img src="https://img.shields.io/github/stars/Lingwcy/eta" alt="GitHub stars" /></a>
-  <a href="https://github.com/Lingwcy/eta/releases"><img src="https://img.shields.io/github/v/release/Lingwcy/eta" alt="Latest release" /></a>
-  <a href="https://github.com/Lingwcy/eta/releases"><img src="https://img.shields.io/github/downloads/Lingwcy/eta/total" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/Lingwcy/eta/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Lingwcy/eta" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-blue" alt="Platform: macOS | Windows" />
-</p>
-<p align="center">桌面与云端通用的 Agent。</p>
+<h1 align="center">Chisel</h1>
+<p align="center">对话驱动的 AI Minecraft 建筑工作台与实时 3D 体素视检器。</p>
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
-Eta 不试图与大厂产品比拼体量，也不想取代你已经顺手的工具。它只是一个真正开源、透明、小巧且持续精进的个人桌面代理——安静地留在你的桌面上，随叫随到。
+![Chisel 系统架构与科研主图](docs/readme/architecture-overview.jpeg)
 
-它不把你锁进某一家模型或某一种单一形态，像水一样顺应你的工作流：装进你的模型、你的本地目录与你的技能，在三个地方自然流动——桌面端处理手头的工作，自托管的 Bot 在合上电脑后继续运行，手机端在路上随时审批；持久的会话与定时任务在三端之间无缝延续。
+**Chisel** 将自然语言直接转化为高细节、可分模块迭代的 Minecraft 建筑，并内置基于 WebGL2 与 MC 原版材质的实时 3D 视检器——支持像在游戏里一样以**创造模式第一人称**自由飞行、行走并深入室内检查每一处细节。
 
-![Eta 桌面端演示](docs/assets/demo.gif)
+![Chisel 演示](docs/readme/hero-demo.gif)
+
+项目基于 [Eta](https://github.com/Lingwcy/eta) 与 [Pi](https://github.com/earendil-works/pi) 构建，将持久化的桌面 Agent 与模块化 **Blueprint-as-Code（代码即蓝图）** 体素引擎结合起来。无论是带完整内饰的现代别墅、盘旋腾云的东方巨龙，还是十几万方块的校园建筑群，Agent 都会拆解模块、在沙盒 `VoxelAPI` 中编写建造代码，并在右侧视检栏实时渲染每一个版本。
+
+## 效果展示
+
+### 现代美式大别墅（含完整内饰）
+
+31,088 方块 · 69×23×69 · 52 种材质 · 30 个可隐藏结构分组
+
+![带完整内饰的现代美式大别墅](docs/readme/big-house.png)
+
+### 青玉腾云龙（参数化雕塑）
+
+44,067 方块 · 136×76×70 · 17 种材质 · 曲线管体与鳞甲程序化生成
+
+![青玉腾云龙](docs/readme/dragon.png)
+
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/Lingwcy/eta/releases) 下载安装包，Eta 会自动更新到新版本。
+### 环境要求
 
-Windows x64 安装包目前未签名，首次安装可能出现 SmartScreen 提示。Windows 命令执行工具需安装 Git for Windows（含 Git Bash）；当前 Windows 不支持受限沙盒执行。详见[发布说明](docs/release.md)和[沙盒指南](docs/user/sandbox.md)。
+- Node.js `>= 22.18.0`
+- `pnpm` `12.x`（或 Vite+ `vp`）
 
-连接 AI 账户或填入自己的 API Key，选择项目文件夹，然后描述要做的工作。会话、项目、技能、子智能体和定时任务的用法见[桌面端指南](docs/user/desktop.zh-CN.md)。如需扩展部署自托管 Bot 或接入手机端，请参阅 [Bot 部署说明](apps/bot/README.md)、[连接 Bot](docs/user/bot.md) 与[手机端指南](docs/user/mobile.md)。
+### 本地运行
+
+```sh
+pnpm install      # 安装工作区依赖
+pnpm dev          # 构建 Electron 并启动桌面端应用
+```
+
+在设置中配置你的 AI 账户或 API Key，新建对话即可开始建造，例如：
+
+- 「制作一个精致包含内饰的现代美式大别墅，带挑高客厅和庭院泳池」
+- 「建造一个精美、气势宏伟的东方巨龙」
+- 「把屋顶设为可隐藏，并帮我把一楼客厅改成石材壁炉和岛台厨房」
 
 ## 仓库结构
 
-本仓库包含 Eta 的各端应用与它们共享的核心。
-
-| 部分               | 说明                                                        |
-| ------------------ | ----------------------------------------------------------- |
-| **apps/desktop**   | macOS 与 Windows 的 Electron 客户端，完整的本地 Agent 体验  |
-| **apps/bot**       | 自托管云端服务，通过 HTTP/SSE 托管 Agent，支持 Discord 接入 |
-| **apps/mobile**    | iOS 与 Android 手机端，连接已部署的 Bot                     |
-| **packages/core**  | 共享核心：项目、持久会话、沙盒、定时任务、审批              |
-| **packages/agent** | Agent 运行时：工具调用与会话管理                            |
-
-Eta 的 Agent 运行时基于 Earendil Works 的 [Pi](https://github.com/earendil-works/pi) —— 一个极简、可扩展的 Agent 框架。
-
-## 参与开发
-
-开发环境、聚焦检查与安装包构建见 [CONTRIBUTING.md](CONTRIBUTING.md)。维护者按[发布指南](docs/release.md)发布版本。
+| 部分 | 说明 |
+| ---- | ---- |
+| **apps/desktop** | Electron 桌面端客户端（macOS / Windows），包含 WebGL2 体素视口、原版材质纹理数组、第一人称漫游控制器与右侧视检面板 |
+| **packages/core** | 共享核心，包含 `voxel` 扩展（`VoxelAPI`、沙盒执行器、`voxel_module` 模块拼装、材质库、版本撤销）以及持久会话与审批机制 |
+| **packages/agent** | 基于 [Pi](https://github.com/earendil-works/pi) 的 Agent 运行时，负责工具调用与会话管理 |
+| **apps/bot** | 继承自 Eta 的自托管 HTTP/SSE Bot 服务端 |
+| **apps/mobile** | 继承自 Eta 的 iOS / Android 移动端伴侣 |
 
 ## 开发命令
 
 ```sh
-vp install        # 用 Vite+ 工具链安装依赖
-vp run dev        # 构建并运行桌面端
-vp run @eta/bot#build   # 构建 Bot 服务
-vp run dev:website     # 启动 Astro 产品官网
-vp run build:website   # 构建静态官网
-vp run package:mac      # 构建 macOS 安装包
-vp run package:win      # 构建 Windows 安装包
+pnpm dev                # 构建 Electron 并以开发模式运行桌面端
+pnpm typecheck          # 运行 TypeScript 类型检查
+pnpm build:desktop      # 构建桌面端应用
+pnpm package:mac        # 打包 macOS 安装包
+pnpm package:win        # 打包 Windows 安装包
 ```
 
 ## 许可证
