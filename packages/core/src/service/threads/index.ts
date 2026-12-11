@@ -30,6 +30,8 @@ import type { ThreadMetadata } from "../../shared/threads.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startTitle } from "./title.ts";
 import { SkillsDoc } from "../skills/extension.ts";
+import { VoxelSceneDoc, summarizeSceneEntries } from "../../agent/extension/voxel/index.ts";
+import type { VoxelSceneSnapshot } from "../../shared/voxel.ts";
 import type { OperationResult, RecoveryState } from "../../agent/protocol.ts";
 import { readOperation, readRecovery } from "./operations.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -108,6 +110,7 @@ export class ThreadService extends Context.Service<
       modelId: string,
       thinkingLevel: ThinkingLevel,
     ): Effect.Effect<OpenThread, ThreadError>;
+    voxelScene(id: string): Effect.Effect<VoxelSceneSnapshot | null, ThreadError>;
     subscribe(
       id: string,
       onSnapshot: Parameters<ObservationService["Service"]["subscribe"]>[1],
@@ -640,6 +643,25 @@ export class ThreadService extends Context.Service<
               return yield* open(id);
             }),
           ),
+        voxelScene: (id) =>
+          Effect.gen(function* () {
+            const runtime = yield* runtimeFor(id);
+            return yield* adapter("无法读取体素场景", async () => {
+              const doc = await runtime.harness.snapshot(
+                VoxelSceneDoc,
+                runtime.conversation.id,
+                BACKGROUND_CONTEXT,
+              );
+              if (!doc || (doc.revision === 0 && doc.entries.length === 0)) return null;
+              return {
+                revision: doc.revision,
+                entries: doc.entries,
+                canvas: summarizeSceneEntries(doc.entries),
+                ...(doc.lastDescription ? { lastDescription: doc.lastDescription } : {}),
+                updatedAt: doc.updatedAt,
+              };
+            });
+          }),
         subscribe: (id, onSnapshot, onError, path) =>
           Effect.gen(function* () {
             const runtime = yield* runtimeFor(id);

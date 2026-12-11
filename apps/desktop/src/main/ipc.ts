@@ -85,6 +85,7 @@ const Command = Schema.Union([
     ),
   }),
   Schema.Struct({ type: Schema.Literal("open"), id: Id }),
+  Schema.Struct({ type: Schema.Literal("voxel-scene"), id: Id }),
   Schema.Struct({ type: Schema.Literal("operation"), id: Id, operationId: Id }),
   Schema.Struct({ type: Schema.Literal("withdraw-input"), id: Id, operationId: Id }),
   Schema.Struct({ type: Schema.Literal("configure-sandbox"), id: Id, mode: SandboxModeSchema }),
@@ -310,6 +311,8 @@ export async function dispatchCommand(application: DesktopApplication, raw: unkn
       );
     case "open":
       return application.openThread(command.id);
+    case "voxel-scene":
+      return application.voxelScene(command.id);
     case "operation":
       return application.operation(command.id, command.operationId);
     case "configure-sandbox":

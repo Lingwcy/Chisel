@@ -1,4 +1,5 @@
 import type { SubagentSummary } from "../shared/subagents.ts";
+import type { VoxelSceneSummary } from "../shared/voxel.ts";
 import type {
   Api,
   AssistantMessage,
@@ -101,6 +102,7 @@ export interface AgentSnapshot {
   approvalHistory?: readonly SandboxApproval[];
   subagents?: readonly SubagentSummary[];
   activeSkills?: readonly ActiveSkill[];
+  voxelScene?: VoxelSceneSummary;
   configuration: {
     model: { provider: string; modelId: string };
     thinkingLevel: ThinkingLevel;

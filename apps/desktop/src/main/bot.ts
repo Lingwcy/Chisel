@@ -1238,6 +1238,7 @@ export function withBot(local: LocalDesktopApplication, bot: DesktopBot) {
         ? choose(bot.create(id, requestId ?? crypto.randomUUID(), configuration))
         : local.createThread(id, requestId, configuration),
     openThread: (id: string) => (isCloudId(id) ? choose(bot.open(id)) : local.openThread(id)),
+    voxelScene: (id: string) => (isCloudId(id) ? Promise.resolve(null) : local.voxelScene(id)),
     operation: (id: string, operationId: string) =>
       isCloudId(id) ? bot.operation(id, operationId) : local.operation(id, operationId),
     configureThread: (...args: Parameters<LocalDesktopApplication["configureThread"]>) =>

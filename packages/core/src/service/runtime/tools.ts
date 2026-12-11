@@ -115,6 +115,7 @@ export function createRuntimeTools({
                   codemode,
                   subagents.tool,
                   schedule,
+                  ...(registry.snapshot().extension("voxel")?.tools ?? []),
                   ...(registry.snapshot().extension("computer")?.tools ?? []),
                 ]
               : { remove: [subagents.updateTool] },

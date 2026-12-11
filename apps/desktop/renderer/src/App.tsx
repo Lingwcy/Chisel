@@ -11,6 +11,7 @@ import { ToastNotice } from "@/components/ui/toast";
 import { useTranslation } from "react-i18next";
 import { lazy, Suspense, useMemo } from "react";
 import { FileViewerPanel } from "@/components/files/file-viewer-panel";
+import { VoxelInspectorPanel } from "@/components/voxel/voxel-inspector-panel";
 import { isCloudId } from "../../src/shared/bot.ts";
 
 const DiffPanel = lazy(() =>
@@ -69,6 +70,16 @@ export function App() {
               <InspectorTabs
                 value={shell.inspectorContent}
                 onChange={shell.selectInspectorContent}
+                voxel={
+                  shell.voxel.available ? (
+                    <VoxelInspectorPanel
+                      threadId={shell.voxel.threadId}
+                      summary={shell.voxel.summary}
+                      building={shell.voxel.building}
+                      activeToolName={shell.voxel.activeToolName}
+                    />
+                  ) : undefined
+                }
                 files={
                   shell.fileViewer.available && shell.fileViewer.active ? (
                     <FileViewerPanel

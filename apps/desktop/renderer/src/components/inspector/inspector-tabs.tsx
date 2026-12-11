@@ -2,9 +2,9 @@ import { useTranslation } from "react-i18next";
 import { t } from "@/i18n";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, FileCode2, FileDiff, Github } from "lucide-react";
+import { Bot, Box, FileCode2, FileDiff, Github } from "lucide-react";
 
-export type InspectorContent = "files" | "github" | "subagents" | "diff";
+export type InspectorContent = "voxel" | "files" | "github" | "subagents" | "diff";
 import { Tabs, TabsList, TabsTrigger, TabsPanel } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
@@ -18,6 +18,7 @@ export function InspectorToolbar({ children }: { children: ReactNode }) {
 export function InspectorTabs({
   value,
   onChange,
+  voxel,
   files,
   github,
   subagents,
@@ -25,6 +26,7 @@ export function InspectorTabs({
 }: {
   value: InspectorContent;
   onChange: (value: InspectorContent) => void;
+  voxel?: ReactNode;
   files?: ReactNode;
   github?: ReactNode;
   subagents?: ReactNode;
@@ -33,26 +35,36 @@ export function InspectorTabs({
   useTranslation();
   const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
   const active =
-    value === "files" && files
-      ? "files"
-      : value === "github" && github
-        ? "github"
-        : value === "subagents" && subagents
-          ? "subagents"
-          : value === "diff" && diff
-            ? "diff"
-            : files
-              ? "files"
-              : subagents
-                ? "subagents"
-                : github
-                  ? "github"
-                  : "diff";
+    value === "voxel" && voxel
+      ? "voxel"
+      : value === "files" && files
+        ? "files"
+        : value === "github" && github
+          ? "github"
+          : value === "subagents" && subagents
+            ? "subagents"
+            : value === "diff" && diff
+              ? "diff"
+              : voxel
+                ? "voxel"
+                : files
+                  ? "files"
+                  : subagents
+                    ? "subagents"
+                    : github
+                      ? "github"
+                      : "diff";
   return (
     <Tabs
       value={active}
       onValueChange={(next) => {
-        if (next === "files" || next === "github" || next === "subagents" || next === "diff")
+        if (
+          next === "voxel" ||
+          next === "files" ||
+          next === "github" ||
+          next === "subagents" ||
+          next === "diff"
+        )
           onChange(next);
       }}
       render={<div className="relative flex min-h-0 flex-1 flex-col" />}
@@ -69,6 +81,16 @@ export function InspectorTabs({
           aria-label={t("inspector:inspectorTabs.sidebarFeatures")}
           className="flex items-center gap-1"
         >
+          {voxel && (
+            <TabsTrigger
+              variant="inspector"
+              value="voxel"
+              aria-label={t("inspector:inspectorTabs.voxel")}
+              title={t("inspector:inspectorTabs.voxel")}
+            >
+              <Box aria-hidden="true" />
+            </TabsTrigger>
+          )}
           {files && (
             <TabsTrigger
               variant="inspector"
@@ -106,6 +128,13 @@ export function InspectorTabs({
           )}
         </TabsList>
       </div>
+      {voxel && (
+        <TabsPanel value="voxel" keepMounted className="flex min-h-0 flex-1 flex-col">
+          <ToolbarContext.Provider value={active === "voxel" ? toolbar : null}>
+            {voxel}
+          </ToolbarContext.Provider>
+        </TabsPanel>
+      )}
       {files && (
         <TabsPanel value="files" keepMounted className="flex min-h-0 flex-1 flex-col">
           <ToolbarContext.Provider value={active === "files" ? toolbar : null}>

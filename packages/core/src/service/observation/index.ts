@@ -7,9 +7,11 @@ import { CompactionEntry, ToolResultEntry, UserEntry } from "@eta/agent";
 import type { AgentState, ConversationView, Cursor, LiveState, SubmissionRecord } from "@eta/agent";
 import { Context, Effect, Layer, Predicate } from "effect";
 import type { SnapshotResponse } from "../../agent/protocol.ts";
+import type { VoxelSceneSummary } from "../../shared/voxel.ts";
 import { adapter, CoreError } from "../errors.ts";
 import type { ThreadRuntime } from "../runtime/index.ts";
 import { SubagentsDoc, SubagentEventEntry } from "../../agent/extension/subagent/index.ts";
+import { VoxelSceneDoc, summarizeSceneEntries } from "../../agent/extension/voxel/index.ts";
 import { SkillsDoc, skillSummary } from "../skills/extension.ts";
 import { AgentModeDoc } from "../runtime/codemode.ts";
 
@@ -42,7 +44,15 @@ export class ObservationService extends Context.Service<
           let stopped = false;
           let delivery: Promise<void> | undefined;
           let pending: ConversationView | undefined;
-          const historyCache: { entries?: ConversationView["entries"] } = {};
+          const historyCache: {
+            entries?: ConversationView["entries"];
+            voxel?: {
+              revision: number;
+              updatedAt: number;
+              count: number;
+              summary?: VoxelSceneSummary;
+            };
+          } = {};
           const stop = () => {
             if (stopped) return;
             stopped = true;
@@ -97,7 +107,15 @@ export class ObservationService extends Context.Service<
 async function project(
   runtime: ThreadRuntime,
   view: ConversationView,
-  cache?: { entries?: ConversationView["entries"] },
+  cache?: {
+    entries?: ConversationView["entries"];
+    voxel?: {
+      revision: number;
+      updatedAt: number;
+      count: number;
+      summary?: VoxelSceneSummary;
+    };
+  },
 ): Promise<SnapshotResponse> {
   const live = (view.docs["pi.live"] ?? {}) as LiveState;
   const agent = (view.docs["pi.agent"] ?? {}) as AgentState;
@@ -241,6 +259,41 @@ async function project(
       waiter.conversationId === runtime.conversation.id && waiter.taskId === live.run?.taskId,
   );
   const approvals = await runtime.approvals.list();
+  const voxelDoc = await runtime.harness.snapshot(
+    VoxelSceneDoc,
+    runtime.conversation.id,
+    BACKGROUND_CONTEXT,
+  );
+  let voxelScene: VoxelSceneSummary | undefined;
+  if (voxelDoc && (voxelDoc.revision > 0 || voxelDoc.entries.length > 0)) {
+    const cached = cache?.voxel;
+    if (
+      cached &&
+      cached.revision === voxelDoc.revision &&
+      cached.updatedAt === voxelDoc.updatedAt &&
+      cached.count === voxelDoc.entries.length
+    ) {
+      voxelScene = cached.summary;
+    } else {
+      voxelScene = {
+        revision: voxelDoc.revision,
+        voxelCount: voxelDoc.entries.length,
+        canvas: summarizeSceneEntries(voxelDoc.entries),
+        ...(voxelDoc.lastDescription ? { lastDescription: voxelDoc.lastDescription } : {}),
+        updatedAt: voxelDoc.updatedAt,
+      };
+      if (cache) {
+        cache.voxel = {
+          revision: voxelDoc.revision,
+          updatedAt: voxelDoc.updatedAt,
+          count: voxelDoc.entries.length,
+          summary: voxelScene,
+        };
+      }
+    }
+  } else if (cache) {
+    cache.voxel = undefined;
+  }
   const snapshot: SnapshotResponse["snapshot"] = {
     inputQueueSupported: true,
     queuedInputs: projectQueuedInputs(
@@ -260,6 +313,7 @@ async function project(
       (
         await runtime.harness.snapshot(SkillsDoc, runtime.conversation.id, BACKGROUND_CONTEXT)
       )?.active.map(skillSummary) ?? [],
+    ...(voxelScene ? { voxelScene } : {}),
     configuration: {
       model: agent.model ?? { provider: "", modelId: "" },
       thinkingLevel: agent.thinkingLevel ?? "off",

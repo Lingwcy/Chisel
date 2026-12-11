@@ -21,6 +21,7 @@ import type {
 import type { CreateThreadConfiguration } from "@eta/core/agent/protocol";
 import type { BotConnection, BotState } from "./shared/bot.ts";
 import type { SubagentCommand, SubagentSummary } from "@eta/core/shared/subagents";
+import type { VoxelSceneSnapshot } from "@eta/core/shared/voxel";
 import type { ImageAttachment, ImageSource } from "@eta/core/images/types";
 import type { AuthProvider, LoginMethod, LoginState } from "./authentication.ts";
 import type { QuotaConnection, SubscriptionQuota } from "@eta/core/shared/subscription-quota";
@@ -61,6 +62,7 @@ export interface AgentBridge {
   openThread(id: string): Promise<SessionResponse>;
   /** Preserve retry policy as data across Electron contextBridge, not a thrown Error. */
   openThreadReply?(id: string): Promise<CommandReply<SessionResponse>>;
+  voxelScene?(id: string): Promise<VoxelSceneSnapshot | null>;
   operation(id: string, operationId: string): Promise<OperationResult>;
   configureSandbox(id: string, mode: SandboxMode): Promise<SessionResponse>;
   configureThread(

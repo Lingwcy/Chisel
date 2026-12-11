@@ -107,39 +107,84 @@ export function useDesktopShell() {
       setInspectorExpanded(true);
     },
   });
+  const voxelScene = inspectorActivity.voxelScene;
+  const voxelBuilding = inspectorActivity.voxelBuilding;
+  const voxelToolName = inspectorActivity.voxelToolName;
+  const voxelRevision = voxelScene?.revision ?? 0;
+  const voxelAvailable =
+    voxelBuilding ||
+    Boolean(voxelScene && (voxelScene.revision > 0 || voxelScene.voxelCount > 0));
+  const voxelTriggerRef = useRef<{
+    threadId?: string;
+    building: boolean;
+    revision: number;
+  }>({
+    threadId: inspectorConversation?.threadId,
+    building: false,
+    revision: 0,
+  });
+  useEffect(() => {
+    const threadId = inspectorConversation?.threadId;
+    const prev = voxelTriggerRef.current;
+    if (prev.threadId !== threadId) {
+      voxelTriggerRef.current = { threadId, building: voxelBuilding, revision: voxelRevision };
+      if (voxelBuilding) {
+        setInspectorContent("voxel");
+        setInspectorExpanded(true);
+      }
+      return;
+    }
+    const startedBuilding = !prev.building && voxelBuilding;
+    const newRevision = voxelRevision > prev.revision && voxelRevision > 0;
+    voxelTriggerRef.current = { threadId, building: voxelBuilding, revision: voxelRevision };
+    if (startedBuilding || newRevision) {
+      setInspectorContent("voxel");
+      setInspectorExpanded(true);
+    }
+  }, [inspectorConversation?.threadId, voxelBuilding, voxelRevision]);
   const diffAvailable = diff.available;
   const fileViewerAvailable = fileViewer.available;
   const activeInspectorContent: InspectorContent =
-    inspectorContent === "files" && fileViewerAvailable
-      ? "files"
-      : inspectorContent === "diff" && diffAvailable
-        ? "diff"
-        : inspectorContent === "github" && githubAvailable
-          ? "github"
-          : inspectorContent === "subagents" && subagents.length
-            ? "subagents"
-            : fileViewerAvailable
-              ? "files"
-              : subagents.length
-                ? "subagents"
-                : githubAvailable
-                  ? "github"
-                  : "diff";
+    inspectorContent === "voxel" && voxelAvailable
+      ? "voxel"
+      : inspectorContent === "files" && fileViewerAvailable
+        ? "files"
+        : inspectorContent === "diff" && diffAvailable
+          ? "diff"
+          : inspectorContent === "github" && githubAvailable
+            ? "github"
+            : inspectorContent === "subagents" && subagents.length
+              ? "subagents"
+              : voxelAvailable
+                ? "voxel"
+                : fileViewerAvailable
+                  ? "files"
+                  : subagents.length
+                    ? "subagents"
+                    : githubAvailable
+                      ? "github"
+                      : "diff";
   const inspectorAvailable =
-    fileViewerAvailable || subagents.length > 0 || githubAvailable || diffAvailable;
+    voxelAvailable ||
+    fileViewerAvailable ||
+    subagents.length > 0 ||
+    githubAvailable ||
+    diffAvailable;
   const inspectorOpen = inspectorAvailable && inspectorExpanded;
   useEffect(() => {
     githubClient.clear();
   }, [githubClient, desktop.library?.bot?.url, desktop.library?.bot?.status]);
   const selectInspectorContent = (next: InspectorContent) => {
     if (
-      next === "files"
-        ? !fileViewerAvailable
-        : next === "diff"
-          ? !diffAvailable
-          : next === "github"
-            ? !githubAvailable
-            : !subagents.length
+      next === "voxel"
+        ? !voxelAvailable
+        : next === "files"
+          ? !fileViewerAvailable
+          : next === "diff"
+            ? !diffAvailable
+            : next === "github"
+              ? !githubAvailable
+              : !subagents.length
     )
       return;
     setInspectorContent(next);
@@ -235,6 +280,13 @@ export function useDesktopShell() {
     selectInspectorContent,
     editors,
     fileViewer,
+    voxel: {
+      available: voxelAvailable,
+      threadId: inspectorConversation?.threadId,
+      summary: voxelScene,
+      building: voxelBuilding,
+      activeToolName: voxelToolName,
+    },
     openGitHubPanel,
     actionError,
     reportError,
