@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { BoundingBox, VoxelSceneEntry } from "@eta/core/shared/voxel";
 import { resolveBlockVisual } from "./block-colors";
+import { BlockTextureAtlas, getFaceTint, resolveBlockTextureSpec } from "./block-textures";
 
 export interface VoxelViewportProps {
   entries: readonly VoxelSceneEntry[];
@@ -22,6 +23,10 @@ const DEFAULT_PITCH = 0.46;
 const PACK_OFFSET = 16384;
 const PACK_STRIDE = 32768;
 
+// Per-instance float layout (11 floats = 44 bytes):
+// offset(3), tintColor(4), emissive(1), texLayers(3: top, side, bottom)
+const INSTANCE_FLOATS = 11;
+
 function packCoord(x: number, y: number, z: number): number {
   return ((x + PACK_OFFSET) * PACK_STRIDE + (y + PACK_OFFSET)) * PACK_STRIDE + (z + PACK_OFFSET);
 }
@@ -35,6 +40,7 @@ layout(location = 2) in vec2 aUv;
 layout(location = 3) in vec3 aOffset;
 layout(location = 4) in vec4 aColor;
 layout(location = 5) in float aEmissive;
+layout(location = 6) in vec3 aTexLayers;
 
 uniform mat4 uViewProj;
 
@@ -42,6 +48,7 @@ out vec3 vNormal;
 out vec2 vUv;
 out vec4 vColor;
 out float vEmissive;
+out vec3 vTexLayers;
 
 void main() {
   vec3 worldPos = aPosition + aOffset;
@@ -50,17 +57,21 @@ void main() {
   vUv = aUv;
   vColor = aColor;
   vEmissive = aEmissive;
+  vTexLayers = aTexLayers;
 }
 `;
 
 const CUBE_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
 in vec3 vNormal;
 in vec2 vUv;
 in vec4 vColor;
 in float vEmissive;
+in vec3 vTexLayers;
 
+uniform sampler2DArray uTextures;
 uniform vec3 uSunDir;
 uniform vec3 uFillDir;
 
@@ -68,25 +79,43 @@ out vec4 fragColor;
 
 void main() {
   vec3 n = normalize(vNormal);
+  float layer = n.y > 0.5 ? vTexLayers.x : (n.y < -0.5 ? vTexLayers.z : vTexLayers.y);
+  // Flip V on side faces so HTML canvas/PNG top-down coordinates align right-side up.
+  vec2 sampleUv = abs(n.y) > 0.5 ? vUv : vec2(vUv.x, 1.0 - vUv.y);
+  vec4 texel = texture(uTextures, vec3(sampleUv, layer));
+
+  if (texel.a < 0.1) discard;
+
+  // For grass_block_side, keep dirt brown while tinting top face green.
+  vec3 tint = vColor.rgb;
+  if (layer > 0.5 && n.y <= 0.5 && vTexLayers.x != vTexLayers.y) {
+    tint = vec3(1.0);
+  }
+
+  vec3 baseColor = texel.rgb * tint;
+
   float sun = max(dot(n, uSunDir), 0.0);
   float fill = max(dot(n, uFillDir), 0.0);
-  float topBoost = n.y > 0.5 ? 1.08 : (n.y < -0.5 ? 0.66 : 0.92);
+  float topBoost = n.y > 0.5 ? 1.06 : (n.y < -0.5 ? 0.68 : 0.92);
 
-  float edge = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
-  float seam = smoothstep(0.0, 0.055, edge);
-  float edgeShade = mix(0.84, 1.0, seam);
+  // Apply subtle synthetic seam only when falling back to untextured layer 0.
+  float edgeShade = 1.0;
+  if (layer < 0.5) {
+    float edge = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+    edgeShade = mix(0.84, 1.0, smoothstep(0.0, 0.055, edge));
+  }
 
-  float light = (0.46 + 0.54 * sun + 0.16 * fill) * topBoost * edgeShade;
-  vec3 lit = vColor.rgb * light;
+  float light = (0.50 + 0.48 * sun + 0.16 * fill) * topBoost * edgeShade;
+  vec3 lit = baseColor * light;
 
   if (vEmissive > 0.5) {
-    lit = mix(lit, vColor.rgb * 1.25 + vec3(0.08, 0.06, 0.02), 0.72);
+    lit = mix(lit, baseColor * 1.18 + vec3(0.05, 0.04, 0.01), 0.72);
   } else if (vEmissive < -0.5) {
     float lum = dot(lit, vec3(0.299, 0.587, 0.114));
     lit = mix(vec3(lum), lit, 0.28) * 0.62;
   }
 
-  fragColor = vec4(clamp(lit, 0.0, 1.0), vColor.a);
+  fragColor = vec4(clamp(lit, 0.0, 1.0), texel.a * vColor.a);
 }
 `;
 
@@ -375,11 +404,12 @@ function isSurrounded(set: ReadonlySet<number>, x: number, y: number, z: number)
 }
 
 /**
- * Pack visible voxel instances with 6-neighbor opaque occlusion culling.
- * On large buildings (30k–150k blocks) this cuts GPU instance count by 60–80%.
+ * Pack visible voxel instances with 6-neighbor opaque occlusion culling
+ * and vanilla Minecraft texture atlas layer lookup.
  */
 function packInstances(
   entries: readonly VoxelSceneEntry[],
+  atlas: BlockTextureAtlas,
   selectedElement?: string | null,
 ): { opaque: Float32Array; opaqueCount: number; translucent: Float32Array; translucentCount: number } {
   const opaqueSet = new Set<number>();
@@ -398,7 +428,7 @@ function packInstances(
 
   let opaqueCount = 0;
   let translucentCount = 0;
-  const visibleMask = new Uint8Array(entries.length); // 0 = culled, 1 = opaque, 2 = translucent
+  const visibleMask = new Uint8Array(entries.length);
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -417,8 +447,8 @@ function packInstances(
     }
   }
 
-  const opaque = new Float32Array(opaqueCount * 8);
-  const translucent = new Float32Array(translucentCount * 8);
+  const opaque = new Float32Array(opaqueCount * INSTANCE_FLOATS);
+  const translucent = new Float32Array(translucentCount * INSTANCE_FLOATS);
   let oPtr = 0;
   let tPtr = 0;
 
@@ -427,6 +457,14 @@ function packInstances(
     if (kind === 0) continue;
     const entry = entries[i]!;
     const visual = resolveBlockVisual(entry.type);
+    const spec = resolveBlockTextureSpec(entry.type);
+    const topLayer = atlas.getLayer(spec.top);
+    const sideLayer = atlas.getLayer(spec.side);
+    const bottomLayer = atlas.getLayer(spec.bottom);
+
+    const hasAnyTexture = topLayer > 0 || sideLayer > 0 || bottomLayer > 0;
+    const tint = hasAnyTexture ? getFaceTint(spec, "top") : visual.rgb;
+
     const dimmed = Boolean(selectedElement && entry.element !== selectedElement);
     const emissiveFlag = dimmed ? -1 : visual.emissive ? 1 : 0;
     const alpha = dimmed ? Math.min(visual.alpha, 0.35) : visual.alpha;
@@ -435,20 +473,26 @@ function packInstances(
       opaque[oPtr++] = entry.x + 0.5;
       opaque[oPtr++] = entry.y + 0.5;
       opaque[oPtr++] = entry.z + 0.5;
-      opaque[oPtr++] = visual.rgb[0];
-      opaque[oPtr++] = visual.rgb[1];
-      opaque[oPtr++] = visual.rgb[2];
+      opaque[oPtr++] = tint[0];
+      opaque[oPtr++] = tint[1];
+      opaque[oPtr++] = tint[2];
       opaque[oPtr++] = alpha;
       opaque[oPtr++] = emissiveFlag;
+      opaque[oPtr++] = topLayer;
+      opaque[oPtr++] = sideLayer;
+      opaque[oPtr++] = bottomLayer;
     } else {
       translucent[tPtr++] = entry.x + 0.5;
       translucent[tPtr++] = entry.y + 0.5;
       translucent[tPtr++] = entry.z + 0.5;
-      translucent[tPtr++] = visual.rgb[0];
-      translucent[tPtr++] = visual.rgb[1];
-      translucent[tPtr++] = visual.rgb[2];
+      translucent[tPtr++] = tint[0];
+      translucent[tPtr++] = tint[1];
+      translucent[tPtr++] = tint[2];
       translucent[tPtr++] = alpha;
       translucent[tPtr++] = emissiveFlag;
+      translucent[tPtr++] = topLayer;
+      translucent[tPtr++] = sideLayer;
+      translucent[tPtr++] = bottomLayer;
     }
   }
 
@@ -531,6 +575,7 @@ export function VoxelViewport({
     });
 
     let rafId: number | null = null;
+    let textureUploadTimer: number | null = null;
     let contextLost = false;
 
     if (!gl) {
@@ -567,6 +612,7 @@ export function VoxelViewport({
     if (!cubeProgram || !gridProgram) return;
 
     const uCubeViewProj = gl.getUniformLocation(cubeProgram, "uViewProj");
+    const uTextures = gl.getUniformLocation(cubeProgram, "uTextures");
     const uSunDir = gl.getUniformLocation(cubeProgram, "uSunDir");
     const uFillDir = gl.getUniformLocation(cubeProgram, "uFillDir");
     const uGridViewProj = gl.getUniformLocation(gridProgram, "uViewProj");
@@ -607,7 +653,7 @@ export function VoxelViewport({
       gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 6 * 4);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
-      const iStride = 8 * 4;
+      const iStride = INSTANCE_FLOATS * 4;
       gl.enableVertexAttribArray(3);
       gl.vertexAttribPointer(3, 3, gl.FLOAT, false, iStride, 0);
       gl.vertexAttribDivisor(3, 1);
@@ -617,6 +663,9 @@ export function VoxelViewport({
       gl.enableVertexAttribArray(5);
       gl.vertexAttribPointer(5, 1, gl.FLOAT, false, iStride, 7 * 4);
       gl.vertexAttribDivisor(5, 1);
+      gl.enableVertexAttribArray(6);
+      gl.vertexAttribPointer(6, 3, gl.FLOAT, false, iStride, 8 * 4);
+      gl.vertexAttribDivisor(6, 1);
     };
 
     bindCubeVao(opaqueVao, opaqueBuffer);
@@ -631,6 +680,17 @@ export function VoxelViewport({
     let opaqueCount = 0;
     let translucentCount = 0;
     let gridVertexCount = 0;
+
+    // Coalesce async PNG texture completions into a single re-pack/re-upload pass.
+    const scheduleTextureReupload = () => {
+      if (textureUploadTimer !== null) return;
+      textureUploadTimer = window.setTimeout(() => {
+        textureUploadTimer = null;
+        uploadScene();
+      }, 32);
+    };
+
+    const atlas = new BlockTextureAtlas(gl, scheduleTextureReupload);
 
     const renderFrame = () => {
       rafId = null;
@@ -682,6 +742,9 @@ export function VoxelViewport({
       gl.uniformMatrix4fv(uCubeViewProj, false, viewProj);
       gl.uniform3f(uSunDir, 0.55, 0.78, 0.3);
       gl.uniform3f(uFillDir, -0.62, 0.35, -0.7);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
+      gl.uniform1i(uTextures, 0);
 
       if (opaqueCount > 0) {
         gl.disable(gl.BLEND);
@@ -710,7 +773,7 @@ export function VoxelViewport({
 
     const uploadScene = () => {
       if (contextLost || gl.isContextLost()) return;
-      const packed = packInstances(entriesRef.current, selectedRef.current);
+      const packed = packInstances(entriesRef.current, atlas, selectedRef.current);
       opaqueCount = packed.opaqueCount;
       translucentCount = packed.translucentCount;
       gl.bindBuffer(gl.ARRAY_BUFFER, opaqueBuffer);
@@ -772,6 +835,8 @@ export function VoxelViewport({
       observer.disconnect();
       themeObserver.disconnect();
       if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (textureUploadTimer !== null) window.clearTimeout(textureUploadTimer);
+      atlas.dispose();
       gl.deleteBuffer(cubeVbo);
       gl.deleteBuffer(opaqueBuffer);
       gl.deleteBuffer(translucentBuffer);
