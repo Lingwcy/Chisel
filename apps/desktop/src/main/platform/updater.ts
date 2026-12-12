@@ -2,7 +2,7 @@ import { LocalizedError } from "../../shared/i18n/messages.ts";
 import type { AppUpdater } from "electron-updater";
 import type { UpdateState } from "../../bridge.ts";
 
-export const releaseUrl = "https://github.com/Lingwcy/eta/releases/latest";
+export const releaseUrl = "https://github.com/Lingwcy/Chisel/releases/latest";
 const startupDelay = 10_000;
 const checkInterval = 4 * 60 * 60 * 1000;
 

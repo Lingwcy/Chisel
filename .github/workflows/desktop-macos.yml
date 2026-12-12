@@ -46,6 +46,10 @@ jobs:
         run: node scripts/desktop-release.ts validate "$RELEASE_TAG"
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+      - name: Build desktop dependencies
+        run: |
+          vp run --no-cache @eta/agent#build
+          vp run --no-cache @eta/computer-use#build
       - name: Verify signing configuration
         run: vp run @eta/desktop#test:packaging
       - name: Build local test installer
@@ -100,6 +104,10 @@ jobs:
         run: node scripts/desktop-release.ts validate "$env:RELEASE_TAG"
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+      - name: Build desktop dependencies
+        run: |
+          vp run --no-cache @eta/agent#build
+          vp run --no-cache @eta/computer-use#build
       - name: Verify signing configuration
         run: vp run @eta/desktop#test:packaging
       - name: Build Windows installer and verify isolated runtime

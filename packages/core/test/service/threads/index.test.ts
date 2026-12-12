@@ -1722,6 +1722,15 @@ test("image admission enforces the selected model's attachment count before star
   expect((await runtime.runPromise(threads.open(created.id))).snapshot.transcript).toHaveLength(0);
 });
 
+const voxelTools = [
+  "voxel_module",
+  "voxel_execute",
+  "voxel_inspect",
+  "voxel_undo",
+  "voxel_materials",
+  "voxel_blueprint",
+];
+
 test("tool toggles change the model catalog for an existing thread and reenabled tools execute", async () => {
   const { runtime, threads, registry, provider, cwd, workspace } = await setup();
   const created = await runtime.runPromise(threads.create(workspace.id));
@@ -1734,7 +1743,7 @@ test("tool toggles change the model catalog for an existing thread and reenabled
         getCurrentTools(context.messages)
           .map((tool) => tool.name)
           .sort(),
-      ).toEqual(["edit", "schedule", "subagent", "write"]);
+      ).toEqual(["edit", "schedule", "subagent", ...voxelTools, "write"].sort());
       return fauxAssistantMessage("No file read");
     },
   ]);
@@ -1751,7 +1760,7 @@ test("tool toggles change the model catalog for an existing thread and reenabled
         getCurrentTools(context.messages)
           .map((tool) => tool.name)
           .sort(),
-      ).toEqual(["bash", "edit", "read", "schedule", "subagent", "write"]);
+      ).toEqual(["bash", "edit", "read", "schedule", "subagent", ...voxelTools, "write"].sort());
       return fauxAssistantMessage(
         fauxToolCall("read", { path: "available.txt" }, { id: "reenabled" }),
         { stopReason: "toolUse" },
@@ -1769,6 +1778,7 @@ test("tool toggles change the model catalog for an existing thread and reenabled
     (context) => {
       expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual([
         "schedule",
+        ...voxelTools,
         "subagent",
       ]);
       return fauxAssistantMessage("All tools disabled");
@@ -2377,6 +2387,7 @@ test("the subagent switch updates open threads, restores coding in orchestrator 
       expect(getCurrentTools(request.messages).map((tool) => tool.name)).toEqual([
         "subagent",
         "schedule",
+        ...voxelTools,
       ]);
       expect(getCurrentSystemMessage(request.messages)?.sections?.subagents).toContain(
         "Delegate all",
@@ -2430,6 +2441,7 @@ test("the subagent switch updates open threads, restores coding in orchestrator 
       expect(getCurrentTools(request.messages).map((tool) => tool.name)).toEqual([
         "subagent",
         "schedule",
+        ...voxelTools,
       ]);
       expect(getCurrentSystemMessage(request.messages)?.sections?.subagents).toContain(
         "Delegate all",
@@ -2533,6 +2545,7 @@ test("orchestrator root offers delegation and scheduling while children retain c
       expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual([
         "subagent",
         "schedule",
+        ...voxelTools,
       ]);
       return fauxAssistantMessage(
         fauxToolCall(

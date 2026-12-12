@@ -9,7 +9,7 @@ import { test } from "vite-plus/test";
 // not a routine edit: every installed client follows these pointers,
 // so it requires an explicit maintainer decision.
 const expectedOwner = "Lingwcy";
-const expectedRepo = "eta";
+const expectedRepo = "Chisel";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
