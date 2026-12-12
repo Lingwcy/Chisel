@@ -17,10 +17,10 @@ await writeFile(
   new URL("package.json", staging),
   JSON.stringify(
     {
-      name: "eta",
-      productName: "Eta",
+      name: "chisel",
+      productName: "Chisel",
       version: manifest.version,
-      description: "Eta desktop coding agent",
+      description: "Chisel Minecraft building workbench",
       private: true,
       main: manifest.main,
     },

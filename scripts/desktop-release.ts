@@ -104,6 +104,9 @@ const types = new Map([
 /** Keep commit descriptions as evidence instead of inventing changes from their titles. */
 export function releaseNotes(root: string, tag: string, repository: string, previous?: string) {
   version(tag);
+  if (!previous && repository === "Lingwcy/Chisel") {
+    return "## Chisel 桌面版首发\n\n- 用自然语言生成和修改 Minecraft 建筑。\n- 实时预览原版方块材质，支持第一人称飞行和室内漫游。\n- 通过模块化蓝图单独调整建筑细节。\n";
+  }
   const range = previous ? `${previous}..${tag}` : tag;
   const log = command(root, "git", [
     "log",
@@ -133,7 +136,7 @@ export function releaseNotes(root: string, tag: string, repository: string, prev
   }
   const introduction = previous
     ? `本次更新包含 ${previous} 之后的提交。`
-    : "Eta 桌面端首次自动发布。";
+    : "Chisel 桌面端首次自动发布。";
   const sections = groups
     .filter((group) => entries.has(group))
     .map((group) => `### ${group}\n\n${entries.get(group)!.join("\n")}`);
@@ -148,9 +151,9 @@ export function releaseNotes(root: string, tag: string, repository: string, prev
 export function installerChecksums(directory: string, tag: string) {
   const expected = version(tag);
   return [
-    `Eta-${expected}-mac-arm64.dmg`,
-    `Eta-${expected}-mac-x64.dmg`,
-    `Eta-${expected}-win-x64.exe`,
+    `Chisel-${expected}-mac-arm64.dmg`,
+    `Chisel-${expected}-mac-x64.dmg`,
+    `Chisel-${expected}-win-x64.exe`,
   ].map((name) => {
     const path = join(directory, name);
     const data = readFileSync(path);
@@ -199,7 +202,7 @@ export function updateFeed(directory: string, tag: string) {
       uploads.push(`${path}.blockmap`);
   }
   // Squirrel.Mac can only install from a zip, so each architecture needs one.
-  const zips = ["arm64", "x64"].map((arch) => `Eta-${expected}-mac-${arch}.zip`);
+  const zips = ["arm64", "x64"].map((arch) => `Chisel-${expected}-mac-${arch}.zip`);
   for (const zip of zips) if (!files.has(zip)) throw new Error(`Update feed is missing ${zip}`);
   const feed: UpdateFeed = {
     version: expected,
@@ -224,7 +227,7 @@ export function windowsUpdateFeed(directory: string, tag: string) {
   const feed = parse(readFileSync(path, "utf8")) as UpdateFeed;
   if (feed.version !== expected)
     throw new Error(`Update feed version ${feed.version} does not match ${tag}`);
-  const name = `Eta-${expected}-win-x64.exe`;
+  const name = `Chisel-${expected}-win-x64.exe`;
   const file = feed.files.find((file) => file.url === name);
   if (!file) throw new Error(`Update feed is missing ${name}`);
   // This release builds only x64; reject references to assets that will not be uploaded.
@@ -264,11 +267,11 @@ export function publishRelease(root: string, tag: string, directory: string, rep
   const checksumsPath = join(directory, "SHA256SUMS.txt");
   const notesPath = join(directory, "release-notes.md");
   const signing = signed
-    ? "本版本使用 Apple Developer ID 签名并完成公证，已安装的签名版 Eta 会通过自动更新收到此版本。"
+    ? "本版本使用 Apple Developer ID 签名并完成公证，已安装的签名版 Chisel 会通过自动更新收到此版本。"
     : "本版本使用 ad-hoc 签名，未经过 Apple Developer ID 签名或公证。若 macOS 阻止首次打开，请确认下载来源后，在「系统设置 → 隐私与安全性」中允许打开。";
   const notes =
     releaseNotes(root, tag, repository, previous) +
-    `\n### macOS 安装包\n\n- Apple Silicon：\`${installers[0]!.name}\`\n- Intel：\`${installers[1]!.name}\`\n\n打开对应 DMG，将 Eta 拖入 Applications 文件夹。\n\n${signing}\n\n### Windows 安装包\n\n- Windows x64：\`${installers[2]!.name}\`\n\n运行 EXE 安装 Eta。此版本未签名，Windows 可能显示 SmartScreen 提示。使用命令执行工具需要先安装 Git for Windows（含 Git Bash）。\n\n### SHA-256\n\n\`\`\`text\n${checksumText}\`\`\`\n\n源码提交：\`${revision}\`。\n`;
+    `\n### macOS 安装包\n\n- Apple Silicon：\`${installers[0]!.name}\`\n- Intel：\`${installers[1]!.name}\`\n\n打开对应 DMG，将 Chisel 拖入 Applications 文件夹。\n\n${signing}\n\n### Windows 安装包\n\n- Windows x64：\`${installers[2]!.name}\`\n\n运行 EXE 安装 Chisel。此版本未签名，Windows 可能显示 SmartScreen 提示。使用命令执行工具需要先安装 Git for Windows（含 Git Bash）。\n\n### SHA-256\n\n\`\`\`text\n${checksumText}\`\`\`\n\n源码提交：\`${revision}\`。\n`;
   writeFileSync(checksumsPath, checksumText);
   writeFileSync(notesPath, notes);
   if (existing) gh(["release", "edit", tag, "--repo", repository, "--notes-file", notesPath]);
@@ -282,7 +285,7 @@ export function publishRelease(root: string, tag: string, directory: string, rep
       "--verify-tag",
       "--draft",
       "--title",
-      `Eta ${tag}`,
+      `Chisel ${tag}`,
       "--notes-file",
       notesPath,
     ]);

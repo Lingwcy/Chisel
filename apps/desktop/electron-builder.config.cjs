@@ -31,7 +31,7 @@ module.exports = {
   beforeBuild: async () => false,
   forceCodeSigning: signedRelease,
   // Writes app-update.yml into the app and platform update feeds next to the installers.
-  publish: { provider: "github", owner: "MeowTownDev", repo: "eta-voxel" },
+  publish: { provider: "github", owner: "Lingwcy", repo: "Chisel" },
   mac: {
     artifactName: "Chisel-${version}-mac-${arch}.${ext}",
     category: "public.app-category.developer-tools",

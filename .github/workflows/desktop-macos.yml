@@ -39,13 +39,13 @@ jobs:
         with:
           node-version: "24"
           cache: true
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
       - name: Validate release version
         if: github.ref_type == 'tag'
         run: node scripts/desktop-release.ts validate "$RELEASE_TAG"
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-      - name: Install dependencies
-        run: vp install --frozen-lockfile
       - name: Verify signing configuration
         run: vp run @eta/desktop#test:packaging
       - name: Build local test installer
@@ -71,7 +71,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:
-          name: Eta-mac-${{ matrix.arch }}
+          name: Chisel-mac-${{ matrix.arch }}
           path: |
             apps/desktop/dist/release/*.dmg
             apps/desktop/dist/release/*.zip
@@ -107,7 +107,7 @@ jobs:
       - name: Upload installer and update feed
         uses: actions/upload-artifact@v7
         with:
-          name: Eta-win-x64
+          name: Chisel-win-x64
           path: |
             apps/desktop/dist/release/*.exe
             apps/desktop/dist/release/*.exe.blockmap
@@ -132,7 +132,7 @@ jobs:
         run: vp install --frozen-lockfile
       - uses: actions/download-artifact@v8
         with:
-          pattern: Eta-*
+          pattern: Chisel-*
           path: .release/assets
           merge-multiple: true
       - name: Generate notes and publish installers

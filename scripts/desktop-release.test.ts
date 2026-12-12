@@ -34,7 +34,7 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), "eta-release-test-"));
   directories.push(root);
   git(root, "init", "-b", "main");
-  git(root, "config", "user.name", "Eta release test");
+  git(root, "config", "user.name", "Chisel release test");
   git(root, "config", "user.email", "eta-release@example.invalid");
   git(root, "config", "core.hooksPath", "/dev/null");
   mkdirSync(join(root, "apps/desktop"), { recursive: true });
@@ -55,7 +55,7 @@ function setup() {
   commit("feat(settings): 添加外观预览");
   setVersion("0.0.3");
   commit("chore(release): bump desktop version to 0.0.3");
-  git(root, "tag", "-a", "v0.0.3", "-m", "Eta v0.0.3");
+  git(root, "tag", "-a", "v0.0.3", "-m", "Chisel v0.0.3");
   const release = (tag: string, publishedAt = "2026-10-01T00:00:00Z"): PublishedRelease => ({
     tag_name: tag,
     draft: false,
@@ -135,25 +135,25 @@ test("tags must name the checked-out source and match both manifest versions", (
 test("all nonempty versioned installers are required and produce accurate checksums", () => {
   const { root } = setup();
   assert.throws(() => installerChecksums(root, "v0.0.3"), /ENOENT/);
-  writeFileSync(join(root, "Eta-0.0.3-mac-arm64.dmg"), "arm64 installer");
-  writeFileSync(join(root, "Eta-0.0.3-mac-x64.dmg"), "");
+  writeFileSync(join(root, "Chisel-0.0.3-mac-arm64.dmg"), "arm64 installer");
+  writeFileSync(join(root, "Chisel-0.0.3-mac-x64.dmg"), "");
   assert.throws(() => installerChecksums(root, "v0.0.3"), /Empty installer/);
-  writeFileSync(join(root, "Eta-0.0.3-mac-x64.dmg"), "x64 installer");
+  writeFileSync(join(root, "Chisel-0.0.3-mac-x64.dmg"), "x64 installer");
   assert.throws(() => installerChecksums(root, "v0.0.3"), /ENOENT/);
-  writeFileSync(join(root, "Eta-0.0.3-win-x64.exe"), "windows installer");
+  writeFileSync(join(root, "Chisel-0.0.3-win-x64.exe"), "windows installer");
   assert.deepEqual(
     installerChecksums(root, "v0.0.3").map(({ name, digest }) => ({ name, digest })),
     [
       {
-        name: "Eta-0.0.3-mac-arm64.dmg",
+        name: "Chisel-0.0.3-mac-arm64.dmg",
         digest: createHash("sha256").update("arm64 installer").digest("hex"),
       },
       {
-        name: "Eta-0.0.3-mac-x64.dmg",
+        name: "Chisel-0.0.3-mac-x64.dmg",
         digest: createHash("sha256").update("x64 installer").digest("hex"),
       },
       {
-        name: "Eta-0.0.3-win-x64.exe",
+        name: "Chisel-0.0.3-win-x64.exe",
         digest: createHash("sha256").update("windows installer").digest("hex"),
       },
     ],
@@ -163,7 +163,7 @@ test("all nonempty versioned installers are required and produce accurate checks
 /** Writes one architecture's zip and dmg with the latest-mac-<arch>.yml electron-builder emits. */
 function writeArchitecture(directory: string, arch: string, version = "0.0.3") {
   const files = ["zip", "dmg"].map((extension) => {
-    const url = `Eta-${version}-mac-${arch}.${extension}`;
+    const url = `Chisel-${version}-mac-${arch}.${extension}`;
     const data = `${extension} ${arch}`;
     writeFileSync(join(directory, url), data);
     return { url, sha512: createHash("sha512").update(data).digest("base64"), size: data.length };
@@ -171,7 +171,7 @@ function writeArchitecture(directory: string, arch: string, version = "0.0.3") {
   // electron-builder can also emit a dmg blockmap; the release must leave it out.
   for (const extension of ["zip", "dmg"])
     writeFileSync(
-      join(directory, `Eta-${version}-mac-${arch}.${extension}.blockmap`),
+      join(directory, `Chisel-${version}-mac-${arch}.${extension}.blockmap`),
       `blockmap ${arch}`,
     );
   writeFileSync(
@@ -189,14 +189,14 @@ function writeArchitecture(directory: string, arch: string, version = "0.0.3") {
 test("per-architecture update feeds merge into one feed that lists every verified zip", () => {
   const { root } = setup();
   writeArchitecture(root, "arm64");
-  assert.throws(() => updateFeed(root, "v0.0.3"), /missing Eta-0\.0\.3-mac-x64\.zip/);
+  assert.throws(() => updateFeed(root, "v0.0.3"), /missing Chisel-0\.0\.3-mac-x64\.zip/);
   writeArchitecture(root, "x64");
   const uploads = updateFeed(root, "v0.0.3").map((path) => path.slice(root.length + 1));
   assert.deepEqual(uploads.toSorted(), [
-    "Eta-0.0.3-mac-arm64.zip",
-    "Eta-0.0.3-mac-arm64.zip.blockmap",
-    "Eta-0.0.3-mac-x64.zip",
-    "Eta-0.0.3-mac-x64.zip.blockmap",
+    "Chisel-0.0.3-mac-arm64.zip",
+    "Chisel-0.0.3-mac-arm64.zip.blockmap",
+    "Chisel-0.0.3-mac-x64.zip",
+    "Chisel-0.0.3-mac-x64.zip.blockmap",
     "latest-mac.yml",
   ]);
   const feed = parse(readFileSync(join(root, "latest-mac.yml"), "utf8")) as {
@@ -207,7 +207,7 @@ test("per-architecture update feeds merge into one feed that lists every verifie
   };
   assert.equal(feed.version, "0.0.3");
   assert.equal(feed.files.length, 4);
-  assert.equal(feed.path, "Eta-0.0.3-mac-arm64.zip");
+  assert.equal(feed.path, "Chisel-0.0.3-mac-arm64.zip");
   assert.equal(feed.releaseDate, "2026-10-08T03:00:00.000Z");
 });
 
@@ -217,8 +217,8 @@ test("an update feed for another version or with a corrupted zip is rejected", (
   writeArchitecture(root, "x64", "0.0.2");
   assert.throws(() => updateFeed(root, "v0.0.3"), /version 0\.0\.2 does not match v0\.0\.3/);
   writeArchitecture(root, "x64");
-  writeFileSync(join(root, "Eta-0.0.3-mac-x64.zip"), "tampered");
-  assert.throws(() => updateFeed(root, "v0.0.3"), /checksum mismatch: Eta-0\.0\.3-mac-x64\.zip/);
+  writeFileSync(join(root, "Chisel-0.0.3-mac-x64.zip"), "tampered");
+  assert.throws(() => updateFeed(root, "v0.0.3"), /checksum mismatch: Chisel-0\.0\.3-mac-x64\.zip/);
 });
 
 test.each([
@@ -236,7 +236,7 @@ test.each([
   }
   const path = join(root, layout === "combined" ? "latest-mac.yml" : `latest-mac-${arch}.yml`);
   const feed = parse(readFileSync(path, "utf8")) as { files: { url: string; size: number }[] };
-  feed.files.find((file) => file.url === `Eta-0.0.3-mac-${arch}.zip`)!.size++;
+  feed.files.find((file) => file.url === `Chisel-0.0.3-mac-${arch}.zip`)!.size++;
   writeFileSync(path, stringify(feed));
   assert.throws(() => updateFeed(root, "v0.0.3"), /size mismatch/);
 });
@@ -254,7 +254,7 @@ test.each(["split", "combined"])(
     const feed = parse(readFileSync(path, "utf8")) as {
       files: { url: string; size: number; sha512: string }[];
     };
-    const zip = feed.files.find((file) => file.url === "Eta-0.0.3-mac-arm64.zip")!;
+    const zip = feed.files.find((file) => file.url === "Chisel-0.0.3-mac-arm64.zip")!;
     writeFileSync(join(root, zip.url), "");
     zip.size = 0;
     zip.sha512 = createHash("sha512").update("").digest("base64");
@@ -264,7 +264,7 @@ test.each(["split", "combined"])(
 );
 
 function writeWindows(directory: string, version = "0.0.3") {
-  const url = `Eta-${version}-win-x64.exe`;
+  const url = `Chisel-${version}-win-x64.exe`;
   const data = "Windows installer";
   const sha512 = createHash("sha512").update(data).digest("base64");
   writeFileSync(join(directory, url), data);
@@ -288,15 +288,15 @@ test("Windows updates require the matching installer, valid digest and nonempty 
   assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /version 0\.0\.2 does not match/);
   writeWindows(root);
   assert.deepEqual(windowsUpdateFeed(root, "v0.0.3"), [
-    join(root, "Eta-0.0.3-win-x64.exe.blockmap"),
+    join(root, "Chisel-0.0.3-win-x64.exe.blockmap"),
     join(root, "latest.yml"),
   ]);
-  writeFileSync(join(root, "Eta-0.0.3-win-x64.exe"), "corrupted");
+  writeFileSync(join(root, "Chisel-0.0.3-win-x64.exe"), "corrupted");
   assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /checksum mismatch/);
   writeWindows(root);
-  rmSync(join(root, "Eta-0.0.3-win-x64.exe.blockmap"));
+  rmSync(join(root, "Chisel-0.0.3-win-x64.exe.blockmap"));
   assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /ENOENT/);
-  writeFileSync(join(root, "Eta-0.0.3-win-x64.exe.blockmap"), "");
+  writeFileSync(join(root, "Chisel-0.0.3-win-x64.exe.blockmap"), "");
   assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /Empty blockmap/);
 });
 
@@ -315,12 +315,12 @@ test("Windows feeds cannot point at installers omitted from the release", () => 
   writeWindows(root);
   const path = join(root, "latest.yml");
   const feed = parse(readFileSync(path, "utf8")) as { files: { url: string }[] };
-  feed.files[0]!.url = "Eta-0.0.3-win-arm64.exe";
+  feed.files[0]!.url = "Chisel-0.0.3-win-arm64.exe";
   writeFileSync(path, stringify(feed));
-  assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /missing Eta-0\.0\.3-win-x64\.exe/);
+  assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /missing Chisel-0\.0\.3-win-x64\.exe/);
   writeWindows(root);
   const otherFeed = parse(readFileSync(path, "utf8")) as { path: string };
-  otherFeed.path = "Eta-0.0.3-win-arm64.exe";
+  otherFeed.path = "Chisel-0.0.3-win-arm64.exe";
   writeFileSync(path, stringify(otherFeed));
   assert.throws(() => windowsUpdateFeed(root, "v0.0.3"), /unexpected installer references/);
 });
@@ -496,14 +496,14 @@ test("publishing creates a complete release and rerunning preserves published ed
   assert.match(state.current.body, /Windows x64/);
   assert.match(state.current.body, /Git for Windows/);
   assert.deepEqual(state.current.assets.map((asset) => asset.name).toSorted(), [
-    "Eta-0.0.3-mac-arm64.dmg",
-    "Eta-0.0.3-mac-arm64.zip",
-    "Eta-0.0.3-mac-arm64.zip.blockmap",
-    "Eta-0.0.3-mac-x64.dmg",
-    "Eta-0.0.3-mac-x64.zip",
-    "Eta-0.0.3-mac-x64.zip.blockmap",
-    "Eta-0.0.3-win-x64.exe",
-    "Eta-0.0.3-win-x64.exe.blockmap",
+    "Chisel-0.0.3-mac-arm64.dmg",
+    "Chisel-0.0.3-mac-arm64.zip",
+    "Chisel-0.0.3-mac-arm64.zip.blockmap",
+    "Chisel-0.0.3-mac-x64.dmg",
+    "Chisel-0.0.3-mac-x64.zip",
+    "Chisel-0.0.3-mac-x64.zip.blockmap",
+    "Chisel-0.0.3-win-x64.exe",
+    "Chisel-0.0.3-win-x64.exe.blockmap",
     "SHA256SUMS.txt",
     "latest-mac.yml",
     "latest.yml",
@@ -540,7 +540,7 @@ test("missing Windows assets prevent publishing even when the macOS build is com
   const { root, release } = setup();
   const { statePath, assets, publish } = githubFixture(root);
   writeFileSync(statePath, JSON.stringify({ previous: [release("v0.0.1")] }));
-  rmSync(join(assets, "Eta-0.0.3-win-x64.exe"));
+  rmSync(join(assets, "Chisel-0.0.3-win-x64.exe"));
   const before = readFileSync(statePath, "utf8");
   assert.throws(publish, /ENOENT/);
   assert.equal(readFileSync(statePath, "utf8"), before);
