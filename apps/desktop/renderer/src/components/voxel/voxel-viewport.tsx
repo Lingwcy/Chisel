@@ -131,11 +131,13 @@ uniform int uPassMode;
 out vec3 vNormal;
 out vec2 vUv;
 flat out int vPaletteId;
+flat out int vFaceRow;
 
 void main() {
   int meta = int(aSizeMeta.w + 0.5);
-  int isRoof = meta >= 65536 ? 1 : 0;
-  int elemId = meta >= 65536 ? (meta - 65536) : meta;
+  int elemId = meta & 65535;
+  int isRoof = (meta >> 16) & 1;
+  int axisCode = (meta >> 17) & 3;
 
   if ((uHideRoof == 1 && isRoof == 1) ||
       (uPassMode == 1 && elemId != uSelectedElementId) ||
@@ -144,6 +146,7 @@ void main() {
     vNormal = vec3(0.0, 1.0, 0.0);
     vUv = vec2(0.0);
     vPaletteId = 0;
+    vFaceRow = 1;
     return;
   }
 
@@ -177,10 +180,33 @@ void main() {
     normal = vec3(0.0, 0.0, -1.0);
   }
 
+  vec2 uv = vec2(u * w, v * h);
+  int faceRow = dir == 0 ? 0 : (dir == 1 ? 2 : 1);
+  if (axisCode == 1) {
+    // Horizontal X-axis logs/pillars: +-X are end-grain, others are horizontal bark
+    if (dir == 2 || dir == 3) {
+      faceRow = 0;
+    } else {
+      faceRow = 1;
+      uv = vec2(v * h, u * w);
+    }
+  } else if (axisCode == 2) {
+    // Horizontal Z-axis logs/pillars: +-Z are end-grain, others are horizontal bark
+    if (dir == 4 || dir == 5) {
+      faceRow = 0;
+    } else {
+      faceRow = 1;
+      if (dir == 2 || dir == 3) {
+        uv = vec2(v * h, u * w);
+      }
+    }
+  }
+
   gl_Position = uViewProj * vec4(worldPos, 1.0);
   vNormal = normal;
-  vUv = vec2(u * w, v * h);
+  vUv = uv;
   vPaletteId = int(aSizeMeta.z + 0.5);
+  vFaceRow = faceRow;
 }
 `;
 
@@ -202,11 +228,13 @@ uniform int uPassMode;
 out vec3 vNormal;
 out vec2 vUv;
 flat out int vPaletteId;
+flat out int vFaceRow;
 
 void main() {
   int meta = int(aScaleMeta.w + 0.5);
-  int isRoof = meta >= 65536 ? 1 : 0;
-  int elemId = meta >= 65536 ? (meta - 65536) : meta;
+  int elemId = meta & 65535;
+  int isRoof = (meta >> 16) & 1;
+  int fullUv = (meta >> 17) & 1;
 
   if ((uHideRoof == 1 && isRoof == 1) ||
       (uPassMode == 1 && elemId != uSelectedElementId) ||
@@ -215,6 +243,7 @@ void main() {
     vNormal = vec3(0.0, 1.0, 0.0);
     vUv = vec2(0.0);
     vPaletteId = 0;
+    vFaceRow = 1;
     return;
   }
 
@@ -222,11 +251,16 @@ void main() {
   vec3 worldPos = aPosition * scale + aCenterPal.xyz;
   gl_Position = uViewProj * vec4(worldPos, 1.0);
   vNormal = aNormal;
-  vec2 uvScale = abs(aNormal.y) > 0.5
-    ? vec2(scale.x, scale.z)
-    : (abs(aNormal.x) > 0.5 ? vec2(scale.z, scale.y) : vec2(scale.x, scale.y));
-  vUv = aUv * uvScale;
+  if (fullUv == 1) {
+    vUv = aUv;
+  } else {
+    vec2 uvScale = abs(aNormal.y) > 0.5
+      ? vec2(scale.x, scale.z)
+      : (abs(aNormal.x) > 0.5 ? vec2(scale.z, scale.y) : vec2(scale.x, scale.y));
+    vUv = aUv * uvScale;
+  }
   vPaletteId = int(aCenterPal.w + 0.5);
+  vFaceRow = aNormal.y > 0.5 ? 0 : (aNormal.y < -0.5 ? 2 : 1);
 }
 `;
 
@@ -239,6 +273,7 @@ precision highp sampler2DArray;
 in vec3 vNormal;
 in vec2 vUv;
 flat in int vPaletteId;
+flat in int vFaceRow;
 
 uniform sampler2DArray uTextures;
 uniform sampler2D uMaterialLut;
@@ -251,7 +286,7 @@ out vec4 fragColor;
 void main() {
   vec3 n = normalize(vNormal);
   int pId = clamp(vPaletteId, 0, 1023);
-  int faceRow = n.y > 0.5 ? 0 : (n.y < -0.5 ? 2 : 1);
+  int faceRow = vFaceRow;
 
   vec4 faceSpec = texelFetch(uMaterialLut, ivec2(pId, faceRow), 0);
   vec4 matProps = texelFetch(uMaterialLut, ivec2(pId, 3), 0);

@@ -137,6 +137,10 @@ const EXACT_HEX: Readonly<Record<string, string>> = {
   redstone_lamp: "#d99242",
   end_rod: "#f4edf5",
   campfire: "#e57f2d",
+  soul_campfire: "#4ed6e0",
+  campfire_fire: "#f2942c",
+  soul_campfire_fire: "#5ae0eb",
+  candle: "#e6d8b5",
 
   // Metals & precious
   iron_block: "#dcdcdc",
@@ -153,6 +157,8 @@ const EXACT_HEX: Readonly<Record<string, string>> = {
   amethyst_block: "#8662be",
   iron_bars: "#8e9294",
   chain: "#3d444d",
+  iron_chain: "#3d444d",
+  copper_chain: "#c06b4f",
 
   // Wool, concrete, terracotta
   white_wool: "#e9ecec",
@@ -204,15 +210,55 @@ const EXACT_HEX: Readonly<Record<string, string>> = {
   bookshelf: "#8e6c3f",
   crafting_table: "#9d7243",
   furnace: "#6e6e6e",
+  blast_furnace: "#5a5a5d",
+  smoker: "#635c55",
   chest: "#a3702c",
+  trapped_chest: "#a16b2a",
+  ender_chest: "#2a4549",
   barrel: "#7c5a37",
+  loom: "#9e8564",
+  cartography_table: "#6a4c32",
+  fletching_table: "#c5b584",
+  smithing_table: "#3b3a44",
   anvil: "#444444",
+  chipped_anvil: "#444444",
+  damaged_anvil: "#444444",
   enchanting_table: "#3b234a",
   lectern: "#9f7b48",
   flower_pot: "#7d4534",
+  decorated_pot: "#8c523c",
   scaffolding: "#bfa55b",
   ladder: "#997848",
   bell: "#e7bf37",
+  cake: "#f2ece2",
+  brewing_stand: "#7d7670",
+  cauldron: "#4a4a4e",
+  water_cauldron: "#4a4a4e",
+  lava_cauldron: "#4a4a4e",
+  powder_snow_cauldron: "#4a4a4e",
+  stonecutter: "#7e7e7e",
+  grindstone: "#8d8a84",
+  hopper: "#4b4b4f",
+  composter: "#795632",
+  daylight_detector: "#9c8d74",
+  repeater: "#8c8989",
+  comparator: "#8c8989",
+  lever: "#6c563a",
+  beacon: "#79e3dc",
+  conduit: "#8ecbc5",
+  sea_pickle: "#6c7f3b",
+  amethyst_cluster: "#a87be6",
+  fern: "#568a38",
+  short_grass: "#5c913b",
+  tall_grass: "#5c913b",
+  azalea: "#5a7c2e",
+  flowering_azalea: "#6f813c",
+  bamboo: "#6e9933",
+  cactus: "#4e7c33",
+  oak_sapling: "#527d2d",
+  spruce_sapling: "#3d5e3d",
+  birch_sapling: "#6a8e46",
+  cherry_sapling: "#e5a5ba",
 };
 
 const SUFFIX_BASES: readonly (readonly [string, string])[] = [
@@ -224,10 +270,17 @@ const SUFFIX_BASES: readonly (readonly [string, string])[] = [
   ["_trapdoor", "_planks"],
   ["_pressure_plate", "_planks"],
   ["_button", "_planks"],
+  ["_wall_hanging_sign", "_planks"],
+  ["_hanging_sign", "_planks"],
+  ["_wall_sign", "_planks"],
+  ["_sign", "_planks"],
+  ["_shelf", "_planks"],
   ["_wall", ""],
   ["_carpet", "_wool"],
   ["_bed", "_wool"],
+  ["_wall_banner", "_wool"],
   ["_banner", "_wool"],
+  ["_candle", "_wool"],
   ["_concrete_powder", "_concrete"],
   ["_glazed_terracotta", "_terracotta"],
   ["_wood", "_log"],
@@ -300,10 +353,18 @@ export function resolveBlockVisual(rawType: string): BlockMaterialVisual {
     type.includes("glow") ||
     type.includes("torch") ||
     type.includes("lamp") ||
+    type.includes("candle") ||
+    type.includes("froglight") ||
+    type.includes("campfire") ||
     type === "shroomlight" ||
     type === "lava" ||
     type === "end_rod" ||
-    type === "campfire";
+    type === "beacon" ||
+    type === "conduit" ||
+    type === "sea_pickle" ||
+    type === "amethyst_cluster" ||
+    type === "magma_block" ||
+    type === "crying_obsidian";
 
   let hex = EXACT_HEX[type];
   if (!hex) {
