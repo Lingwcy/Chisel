@@ -257,6 +257,14 @@ async function createLocalDesktopApplication(
       ) => selectThread(threads.create(workspaceId, requestId, configuration)),
       openThread: (id: string) => selectThread(threads.open(id)),
       voxelScene: (id: string) => run(threads.voxelScene(id)),
+      exportVoxelBlueprint: (id: string, format: "schem" | "litematic") =>
+        run(threads.exportVoxelBlueprint(id, format)),
+      importVoxelBlueprint: (
+        id: string,
+        bytes: Uint8Array,
+        fileName: string,
+        clearFirst?: boolean,
+      ) => run(threads.importVoxelBlueprint(id, bytes, fileName, clearFirst)),
       operation: (id: string, operationId: string) => run(threads.operation(id, operationId)),
       threadFile: async (id: string) => {
         const thread = await run(threads.get(id));

@@ -108,9 +108,18 @@ export function transformModuleEntries(
 
     let state: BlockState | undefined;
     if (entry.state) {
+      const rotatedAxis =
+        entry.state.axis && (rotationY === 90 || rotationY === 270)
+          ? entry.state.axis === "x"
+            ? ("z" as const)
+            : entry.state.axis === "z"
+              ? ("x" as const)
+              : entry.state.axis
+          : entry.state.axis;
       state = {
         ...entry.state,
         ...(entry.state.facing ? { facing: rotateFacingY(entry.state.facing, rotationY) } : {}),
+        ...(rotatedAxis ? { axis: rotatedAxis } : {}),
       };
     }
 

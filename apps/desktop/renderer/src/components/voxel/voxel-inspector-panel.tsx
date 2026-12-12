@@ -1,10 +1,23 @@
-import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Box, ChevronDown, ChevronUp, Eye, Layers, RotateCcw } from "lucide-react";
-import type { VoxelSceneSnapshot, VoxelSceneSummary } from "@eta/core/shared/voxel";
+import {
+  Box,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Eye,
+  EyeOff,
+  Home,
+  Layers,
+  RotateCcw,
+  Upload,
+} from "lucide-react";
+import type { BoundingBox, VoxelSceneSnapshot, VoxelSceneSummary } from "@eta/core/shared/voxel";
 import { InspectorToolbar } from "@/components/inspector/inspector-tabs";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
+import { isRoofElementName } from "./voxel-mesher";
 import { VoxelViewport, type VoxelCameraMode } from "./voxel-viewport";
 
 export interface VoxelInspectorPanelProps {
@@ -59,6 +72,8 @@ function toolActivityLabel(toolName?: string): string {
       return t("inspector:voxelPanel.statusUndo");
     case "voxel_inspect":
       return t("inspector:voxelPanel.statusInspect");
+    case "voxel_blueprint":
+      return t("inspector:voxelPanel.statusBlueprint");
     default:
       return t("inspector:voxelPanel.statusBuilding");
   }
@@ -72,14 +87,17 @@ export function VoxelInspectorPanel({
 }: VoxelInspectorPanelProps) {
   useTranslation();
   const [selectedElement, setSelectedElement] = useState<string | null>(null);
+  const [hideRoof, setHideRoof] = useState(false);
   const [elementsExpanded, setElementsExpanded] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
   const [cameraMode, setCameraMode] = useState<VoxelCameraMode>("orbit");
   const [flying, setFlying] = useState(true);
   const [pointerLocked, setPointerLocked] = useState(false);
+  const [ioBusy, setIoBusy] = useState(false);
   const [loaded, setLoaded] = useState<{ threadId: string; scene: VoxelSceneSnapshot } | null>(
     null,
   );
+  const captureMultiViewRef = useRef<(() => string | null) | null>(null);
 
   const summaryRevision = summary?.revision ?? 0;
   const summaryUpdatedAt = summary?.updatedAt ?? 0;
@@ -105,11 +123,29 @@ export function VoxelInspectorPanel({
   }, [threadId, summaryRevision, summaryUpdatedAt, summaryVoxelCount]);
 
   const scene = loaded && loaded.threadId === threadId ? loaded.scene : undefined;
-  const entries = scene?.entries ?? [];
+  const packed = scene?.packed;
+  const legacyEntries = scene?.entries ?? [];
   const canvas = scene?.canvas ?? summary?.canvas;
-  const worldBBox = canvas?.worldBBox ?? {
-    min: [0, 0, 0] as [number, number, number],
-    max: [0, 0, 0] as [number, number, number],
+  const totalVoxelCount = packed ? packed.count : legacyEntries.length;
+
+  const roofVoxelCount = useMemo(() => {
+    if (!canvas) return 0;
+    let sum = 0;
+    for (const el of canvas.elements) {
+      if (isRoofElementName(el.name)) sum += el.voxelCount;
+    }
+    return sum;
+  }, [canvas]);
+
+  const hasRoofElements = roofVoxelCount > 0;
+  const effectiveHideRoof = hideRoof && hasRoofElements && roofVoxelCount < totalVoxelCount;
+  const visibleVoxelCount = effectiveHideRoof
+    ? Math.max(0, totalVoxelCount - roofVoxelCount)
+    : totalVoxelCount;
+
+  const worldBBox: BoundingBox = canvas?.worldBBox ?? {
+    min: [0, 0, 0],
+    max: [0, 0, 0],
   };
 
   const activeSelectedElement = useMemo(() => {
@@ -118,20 +154,68 @@ export function VoxelInspectorPanel({
   }, [selectedElement, canvas]);
 
   const dimensions = useMemo(() => {
-    if (!canvas || entries.length === 0) return null;
+    if (!canvas || totalVoxelCount === 0) return null;
     const w = Math.max(1, Math.round(worldBBox.max[0] - worldBBox.min[0] + 1));
     const h = Math.max(1, Math.round(worldBBox.max[1] - worldBBox.min[1] + 1));
     const d = Math.max(1, Math.round(worldBBox.max[2] - worldBBox.min[2] + 1));
     return `${w}×${h}×${d}`;
-  }, [canvas, entries.length, worldBBox]);
+  }, [canvas, totalVoxelCount, worldBBox]);
 
   const uniqueMaterials = useMemo(() => {
-    const types = new Set<string>();
-    for (const entry of entries) types.add(entry.type);
-    return types.size;
-  }, [entries]);
+    if (packed) return packed.palette.length;
+    if (legacyEntries.length > 0) {
+      const types = new Set<string>();
+      for (const entry of legacyEntries) types.add(entry.type);
+      return types.size;
+    }
+    if (canvas) {
+      const types = new Set<string>();
+      for (const el of canvas.elements) {
+        for (const m of el.materials) types.add(m);
+      }
+      return types.size;
+    }
+    return 0;
+  }, [packed, legacyEntries, canvas]);
 
-  const displayRevision = summary?.revision ?? scene?.revision ?? 0;
+  const displayRevision = scene?.revision ?? summary?.revision ?? 0;
+
+  const handleImportBlueprint = async () => {
+    if (!threadId || ioBusy || !window.eta.importVoxelBlueprint) return;
+    setIoBusy(true);
+    try {
+      const imported = await window.eta.importVoxelBlueprint(threadId, false);
+      if (imported) {
+        setLoaded({ threadId, scene: imported });
+        setResetSignal((n) => n + 1);
+      }
+    } catch {
+      // Errors surface via IPC reply toast if needed
+    } finally {
+      setIoBusy(false);
+    }
+  };
+
+  const handleExportBlueprint = async (format: "schem" | "litematic") => {
+    if (!threadId || ioBusy || totalVoxelCount === 0 || !window.eta.exportVoxelBlueprint) return;
+    setIoBusy(true);
+    try {
+      await window.eta.exportVoxelBlueprint(threadId, format);
+    } catch {
+      // Ignore canceled/failed save
+    } finally {
+      setIoBusy(false);
+    }
+  };
+
+  const handleCaptureMultiView = () => {
+    const dataUrl = captureMultiViewRef.current?.();
+    if (!dataUrl) return;
+    const link = document.createElement("a");
+    link.href = dataUrl;
+    link.download = `chisel-4view-v${displayRevision || 1}.png`;
+    link.click();
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -152,59 +236,134 @@ export function VoxelInspectorPanel({
             </span>
           )}
         </div>
-        {entries.length > 0 && (
-          <div className="flex items-center gap-0.5">
-            <Button
-              variant="ghost-muted"
-              size="compact"
-              selected={cameraMode === "fp"}
-              aria-pressed={cameraMode === "fp"}
-              aria-label={t("inspector:voxelPanel.modeFirstPerson")}
-              title={
-                cameraMode === "fp"
-                  ? t("inspector:voxelPanel.modeOrbit")
-                  : t("inspector:voxelPanel.modeFirstPerson")
-              }
-              onClick={() => setCameraMode((m) => (m === "fp" ? "orbit" : "fp"))}
-            >
-              <Eye className="size-3.5" aria-hidden="true" />
-              <span>
-                {cameraMode === "fp"
-                  ? t("inspector:voxelPanel.modeFirstPerson")
-                  : t("inspector:voxelPanel.modeOrbit")}
-              </span>
-            </Button>
+        <div className="flex items-center gap-0.5">
+          {threadId && window.eta.importVoxelBlueprint && (
             <Button
               variant="ghost-muted"
               size="icon-xs"
-              aria-label={t("inspector:voxelPanel.resetCamera")}
-              title={t("inspector:voxelPanel.resetCamera")}
-              onClick={() => setResetSignal((n) => n + 1)}
+              disabled={ioBusy}
+              aria-label={t("inspector:voxelPanel.importBlueprint")}
+              title={t("inspector:voxelPanel.importBlueprint")}
+              onClick={() => void handleImportBlueprint()}
             >
-              <RotateCcw className="size-3.5" aria-hidden="true" />
+              <Upload className="size-3.5" aria-hidden="true" />
             </Button>
-          </div>
-        )}
+          )}
+          {totalVoxelCount > 0 && (
+            <>
+              {hasRoofElements && (
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  selected={effectiveHideRoof}
+                  aria-pressed={effectiveHideRoof}
+                  aria-label={
+                    effectiveHideRoof
+                      ? t("inspector:voxelPanel.showRoof")
+                      : t("inspector:voxelPanel.hideRoof")
+                  }
+                  title={
+                    effectiveHideRoof
+                      ? t("inspector:voxelPanel.showRoof")
+                      : t("inspector:voxelPanel.hideRoof")
+                  }
+                  onClick={() => setHideRoof((v) => !v)}
+                >
+                  {effectiveHideRoof ? (
+                    <EyeOff className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <Home className="size-3.5" aria-hidden="true" />
+                  )}
+                </Button>
+              )}
+              {threadId && window.eta.exportVoxelBlueprint && (
+                <>
+                  <Button
+                    variant="ghost-muted"
+                    size="compact"
+                    disabled={ioBusy}
+                    title={t("inspector:voxelPanel.exportSchem")}
+                    onClick={() => void handleExportBlueprint("schem")}
+                  >
+                    <Download className="size-3.5" aria-hidden="true" />
+                    <span>.schem</span>
+                  </Button>
+                  <Button
+                    variant="ghost-muted"
+                    size="compact"
+                    disabled={ioBusy}
+                    title={t("inspector:voxelPanel.exportLitematic")}
+                    onClick={() => void handleExportBlueprint("litematic")}
+                  >
+                    <Download className="size-3.5" aria-hidden="true" />
+                    <span>.litematic</span>
+                  </Button>
+                </>
+              )}
+              <Button
+                variant="ghost-muted"
+                size="icon-xs"
+                aria-label={t("inspector:voxelPanel.captureMultiView")}
+                title={t("inspector:voxelPanel.captureMultiView")}
+                onClick={handleCaptureMultiView}
+              >
+                <Camera className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                variant="ghost-muted"
+                size="compact"
+                selected={cameraMode === "fp"}
+                aria-pressed={cameraMode === "fp"}
+                aria-label={t("inspector:voxelPanel.modeFirstPerson")}
+                title={
+                  cameraMode === "fp"
+                    ? t("inspector:voxelPanel.modeOrbit")
+                    : t("inspector:voxelPanel.modeFirstPerson")
+                }
+                onClick={() => setCameraMode((m) => (m === "fp" ? "orbit" : "fp"))}
+              >
+                <Eye className="size-3.5" aria-hidden="true" />
+                <span>
+                  {cameraMode === "fp"
+                    ? t("inspector:voxelPanel.modeFirstPerson")
+                    : t("inspector:voxelPanel.modeOrbit")}
+                </span>
+              </Button>
+              <Button
+                variant="ghost-muted"
+                size="icon-xs"
+                aria-label={t("inspector:voxelPanel.resetCamera")}
+                title={t("inspector:voxelPanel.resetCamera")}
+                onClick={() => setResetSignal((n) => n + 1)}
+              >
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+              </Button>
+            </>
+          )}
+        </div>
       </InspectorToolbar>
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface-soft/50">
-        {entries.length > 0 ? (
+        {totalVoxelCount > 0 ? (
           <>
             <ViewportErrorBoundary resetKey={`${threadId ?? ""}:${displayRevision}`}>
               <VoxelViewport
-                entries={entries}
+                packed={packed}
+                entries={packed ? undefined : legacyEntries}
                 worldBBox={worldBBox}
                 selectedElement={activeSelectedElement}
+                hideRoof={effectiveHideRoof}
                 resetSignal={resetSignal}
                 mode={cameraMode}
                 flying={flying}
                 onFlyingChange={setFlying}
                 onPointerLockChange={setPointerLocked}
+                captureMultiViewRef={captureMultiViewRef}
               />
             </ViewportErrorBoundary>
             <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
               <span className="rounded-md border border-border/70 bg-panel/85 px-2 py-0.5 text-[11px] text-strong backdrop-blur-xs">
-                {t("inspector:voxelPanel.blockCount", { count: entries.length })}
+                {t("inspector:voxelPanel.blockCount", { count: visibleVoxelCount })}
               </span>
               {dimensions && (
                 <span className="rounded-md border border-border/70 bg-panel/85 px-2 py-0.5 font-mono text-[11px] text-subtle backdrop-blur-xs">
@@ -239,7 +398,7 @@ export function VoxelInspectorPanel({
             </div>
           </>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+          <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
             <div className="flex size-10 items-center justify-center rounded-xl border border-border/70 bg-panel text-subtle">
               <Box className="size-5" aria-hidden="true" />
             </div>
@@ -253,6 +412,17 @@ export function VoxelInspectorPanel({
                 ? t("inspector:voxelPanel.buildingHint")
                 : t("inspector:voxelPanel.emptyHint")}
             </p>
+            {!building && threadId && window.eta.importVoxelBlueprint && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={ioBusy}
+                onClick={() => void handleImportBlueprint()}
+              >
+                <Upload className="size-3.5" aria-hidden="true" />
+                <span>{t("inspector:voxelPanel.importBlueprint")}</span>
+              </Button>
+            )}
           </div>
         )}
       </div>

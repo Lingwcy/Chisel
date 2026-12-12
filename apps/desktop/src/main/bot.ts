@@ -1239,6 +1239,19 @@ export function withBot(local: LocalDesktopApplication, bot: DesktopBot) {
         : local.createThread(id, requestId, configuration),
     openThread: (id: string) => (isCloudId(id) ? choose(bot.open(id)) : local.openThread(id)),
     voxelScene: (id: string) => (isCloudId(id) ? Promise.resolve(null) : local.voxelScene(id)),
+    exportVoxelBlueprint: (id: string, format: "schem" | "litematic") =>
+      isCloudId(id)
+        ? Promise.reject(new LocalizedError("errors:bot.cloudFilesCannotBeOpenedLocally"))
+        : local.exportVoxelBlueprint(id, format),
+    importVoxelBlueprint: (
+      id: string,
+      bytes: Uint8Array,
+      fileName: string,
+      clearFirst?: boolean,
+    ) =>
+      isCloudId(id)
+        ? Promise.reject(new LocalizedError("errors:bot.cloudFilesCannotBeOpenedLocally"))
+        : local.importVoxelBlueprint(id, bytes, fileName, clearFirst),
     operation: (id: string, operationId: string) =>
       isCloudId(id) ? bot.operation(id, operationId) : local.operation(id, operationId),
     configureThread: (...args: Parameters<LocalDesktopApplication["configureThread"]>) =>

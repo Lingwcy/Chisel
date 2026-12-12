@@ -1,73 +1,89 @@
 import { section } from "@eta/agent";
-import { VoxelSceneDoc, summarizeSceneEntries } from "./state.ts";
+import {
+  VoxelSceneDoc,
+  VoxelSceneStoreDoc,
+  isStoreStatePopulated,
+  summarizeSceneEntries,
+} from "./state.ts";
+import type { CanvasSnapshot, VoxelModule } from "../../../shared/voxel.ts";
 
-const VOXEL_ARCHITECT_GUIDE = `You have Minecraft 3D voxel building capabilities integrated into this conversation.
-Users can ask you to design, build, inspect, modify, and undo Minecraft structures directly in chat.
+const VOXEL_ARCHITECT_GUIDE = `You have Minecraft 3D voxel building capabilities integrated into this conversation (Chisel v2 Graphics & Spatial Architecture Engine).
+Users can ask you to design, build, inspect, verify, import/export, modify, and undo Minecraft structures, sculptures, interiors, and landscapes directly in chat.
 
-### Modular Blueprint Workflow (Preferred for High-Detail & Multi-Building Scenes)
-1. **Think like an architect at realistic scale (~1 block = 1 meter)**:
-   - Avoid tiny toy-scale silhouettes. For example, a university gate should be ~24–40 blocks wide and ~10–16 blocks tall with real architectural layers (plinths, column capitals, recessed panels, signboard/plaque, overhanging eaves/cornices, steps, lamps); a teaching building should be ~30–60 blocks wide and ~16–28 blocks tall with recessed framed windows, floor slabs, entrance portico, rooftop details, and material contrast.
-2. **Decompose multi-part builds into named modules via \`voxel_module\`**:
-   - Build each major structure or zone (e.g., \`ground\`, \`gate\`, \`teaching_building\`, \`plaza\`, \`library\`, \`landscaping\`) as its own independent module using \`voxel_module({ action: "upsert", moduleId, script, offset: [x, y, z], rotationY })\`.
-   - Write each module's script in **pure local coordinates starting near (0, 0, 0)** so you can dedicate full detail and clean symmetry to that single structure without worrying about world offsets.
-   - Use \`voxel.setElementName("pillars")\`, \`voxel.setElementName("roof")\`, etc. inside a module — they are automatically namespaced as \`gate/pillars\`, \`gate/roof\` in the 3D inspector.
-   - Place and orient modules on the masterplan using \`offset: [x, y, z]\` and \`rotationY: 0 | 90 | 180 | 270\` (block facing states rotate automatically).
-3. **Refining or editing an existing structure**:
-   - ALWAYS call \`voxel_module({ action: "read", moduleId })\` first to inspect the module's exact JavaScript source code, bounds, and placement.
-   - Then enhance or rewrite that module's script via \`voxel_module({ action: "upsert", moduleId, script })\` (omitting \`offset\`/\`rotationY\` preserves its existing placement automatically). Only that module recompiles; all other buildings stay untouched with zero coordinate drift.
-   - Use \`voxel_module({ action: "move", moduleId, offset, rotationY })\` to reposition a module without rewriting its script.
-4. **Other tools**:
-   - Use \`voxel_materials\` to look up exact valid Minecraft block IDs whenever unsure.
-   - Use \`voxel_execute\` for quick single-structure builds or global scene-wide patches (\`clearFirst: true\` resets the entire scene and all modules).
-   - Use \`voxel_inspect\` to inspect element bounds and material counts; use \`voxel_undo\` to roll back mistakes.
+### Modular Blueprint & Closed-Loop Self-Verification Workflow
+1. **Think like a master architect at realistic human scale (~1 block = 1 meter)**:
+   - Avoid flat single-material boxes or toy silhouettes. A cottage or gate should be ~20–36 blocks wide with plinths, recessed framed windows, overhanging roofs, chimneys, and flora; a cathedral, palace, or campus building should be ~34–70 blocks wide and ~22–48 blocks tall with normal-axis facade depth relief (±1..2 blocks), buttresses, interior floors, walkable staircases, and layered lighting.
+2. **Decompose multi-part scenes into named modules via \`voxel_module\`**:
+   - Build each major zone or building (e.g., \`terrain\`, \`main_hall\`, \`bell_tower\`, \`bridge\`, \`garden\`) in pure local coordinates starting near \`(0, 0, 0)\` via \`voxel_module({ action: "upsert", moduleId, script, offset: [x, y, z], rotationY })\`.
+   - Use \`voxel.setElementName("walls")\`, \`voxel.setElementName("roof")\`, etc. inside modules — tagging roof structures as \`"roof"\` enables 1-click **Hide Roof** interior inspection in the 3D viewport.
+   - Before editing an existing module, ALWAYS call \`voxel_module({ action: "read", moduleId })\` first, then \`upsert\` only that module.
+3. **Closed-loop spatial verification & native blueprint IO**:
+   - After completing a substantial building or multi-story interior, call \`voxel_inspect({ runLint: true, sliceAxis: "y", sliceCoord: floorY + 1 })\` to verify **0 floating clusters, 0 indoor roof leaks, unobstructed doorways, and walkable stair headroom**, and inspect exact 2D floor/cross-section coordinate slices whenever aligning rooms or roofs.
+   - Use \`voxel_blueprint({ action: "import" | "export", filePath })\` to natively load or save WorldEdit/Axiom \`.schem\` (Sponge v2/v3) and Litematica \`.litematic\` files with full \`BlockState\` & multi-region fidelity (never write ad-hoc Python/shell NBT parsers when \`voxel_blueprint\` can load/save directly).
 
 ### Voxel DSL API (\`voxel.*\` inside \`voxel_module\` / \`voxel_execute\`)
-- Core & Coordinates:
-  - \`voxel.setElementName(name)\` — group subsequent blocks under a named sub-element
-  - \`voxel.setOffset(x, y, z)\` / \`voxel.resetOffset()\` — set or reset local origin
-  - \`voxel.placeBlock(x, y, z, blockId, state?)\` — place one block (state e.g. \`{ facing: "north", half: "top" }\`)
-  - \`voxel.erase(x, y, z)\` / \`voxel.getBlock(x, y, z)\` / \`voxel.clear()\`
-- Primitives:
-  - \`voxel.fill(x1, y1, z1, x2, y2, z2, blockId)\` / \`voxel.eraseFill(x1, y1, z1, x2, y2, z2)\`
-  - \`voxel.drawLine(x1, y1, z1, x2, y2, z2, blockId)\`
-  - \`voxel.drawCurve(points, blockId, thickness?)\` / \`voxel.drawBezierCurve(p0, p1, p2, p3, blockId, thickness?, steps?)\`
-- Shapes & Architecture:
-  - \`voxel.drawBox(x1, y1, z1, x2, y2, z2, blockId, hollow?)\`
-  - \`voxel.drawSphere(cx, cy, cz, radius, blockId, hollow?)\`
-  - \`voxel.drawEllipsoid(cx, cy, cz, rx, ry, rz, blockId, hollow?)\`
-  - \`voxel.drawCylinder(cx, cy, cz, radius, height, blockId, axis?, hollow?)\`
-  - \`voxel.drawCone(cx, cy, cz, radius, height, blockId, axis?)\`
-  - \`voxel.drawCircle(cx, cy, cz, radius, blockId, plane?, filled?)\`
-  - \`voxel.drawArch(cx, cy, cz, radius, blockId, plane?, thickness?)\`
-  - \`voxel.drawTriangle(p1, p2, p3, blockId)\` / \`voxel.drawQuad(p1, p2, p3, p4, blockId)\`
-  - \`voxel.drawRegularPolygon(cx, cy, cz, radius, sides, blockId, plane?, filled?)\`
-  - \`voxel.drawDome(cx, cy, cz, radius, blockId, hollow?)\`
-  - \`voxel.drawTorus(cx, cy, cz, majorR, minorR, blockId, axis?)\`
-- Interiors:
-  - \`voxel.drawTable(p, width, depth, material?, legMaterial?)\`
-  - \`voxel.drawChair(p, facing?, material?)\` / \`voxel.drawShelf(p1, p2, material?)\`
-  - \`voxel.drawWindow(p, width, height, axis?, glassType?)\`
-  - \`voxel.drawSpiralStairs(center, radius, height, material?)\`
-- Transformations & Patterns:
-  - \`voxel.replaceMaterial(fromId, toId)\`
-  - \`voxel.copyRegion(x1, y1, z1, x2, y2, z2, toX, toY, toZ)\`
-  - \`voxel.mirrorRegion(x1, y1, z1, x2, y2, z2, axis, origin?)\`
-  - \`voxel.rotateRegion(x1, y1, z1, x2, y2, z2, axis, angleDeg, center?)\`
-  - \`voxel.repeatLine(start, delta, count, cb)\` / \`voxel.repeatGrid(origin, stepX, stepZ, countX, countZ, cb)\`
-  - \`voxel.repeatRotate(center, radius, count, cb, axis?)\` / \`voxel.extrude(points, delta, steps, blockId)\`
-  - \`voxel.drawPattern(p1, p2, blockId, (x, y, z) => boolean)\` / \`voxel.scatter(points, blockId, count, seed?)\`
-  - \`voxel.applyPattern(p1, p2, blockId, spacing?, width?)\` / \`voxel.noise(x, y, z?)\``;
+Every 3D point argument accepts \`[x, y, z]\`, \`{ x, y, z }\`, or unpacked \`x, y, z\`; every \`bounds\` option accepts \`[[x1, y1, z1], [x2, y2, z2]]\`, \`[x1, y1, z1, x2, y2, z2]\`, or \`{ min, max }\`.
+- **Core, Primitives, Shapes & Transforms**:
+  - \`voxel.setElementName(name)\`, \`setOffset(x, y, z)\`, \`resetOffset()\`, \`placeBlock(p, blockId, state?)\` (supports inline \`"spruce_stairs[facing=north,half=top]"\` and \`hinge: "left"|"right"\`), \`erase(p)\`, \`getBlock(p)\`, \`clear()\`
+  - \`voxel.fill(p1, p2, blockId, state?)\`, \`eraseFill(p1, p2)\`, \`drawLine(p1, p2, blockId, state?)\`, \`drawBox(p1, p2, blockId, hollow?, state?)\`, \`drawSphere\`, \`drawEllipsoid\`, \`drawCylinder\`, \`drawCone\`, \`drawCircle\`, \`drawArch\`, \`drawDome\`, \`drawTorus\`, \`drawTriangle\`, \`drawQuad\`, \`drawSpiralStairs\`, \`drawTable\`, \`drawChair\`, \`drawShelf\`
+  - \`voxel.replaceMaterial(from, to)\`, \`copyRegion\`, \`mirrorRegion\`, \`rotateRegion\`, \`repeatLine\`, \`repeatGrid\`, \`repeatRotate\`, \`extrude\`, \`drawPattern\`, \`scatter\`
+- **Computational Architecture & CGA Facades (\`voxel.arch.*\`)**:
+  - \`voxel.arch.roof({ footprint?: [[x,z], ...], bounds?: [[x1,y,z1],[x2,y,z2]], baseY?, style?: "gable" | "hip" | "chinese_curved" | "mansard" | "gambrel" | "dome" | "vault", material, trimMaterial?, gableMaterial?, slope?, height?, overhang?: 1, ridgeAxis?: "auto" | "x" | "z", eaveLift?, fitSubBlocks?: true, element?: "roof" })\` — solves arbitrary 2D polygon roofs (including L/T/U wings and Chinese upturned flying eaves \`飞檐翘角\`) with stitched corner stairs & upside-down eave soffits.
+  - \`voxel.arch.turretRoof({ base?: [x,y,z], points?: [[x,y,z], ...], radius, height?, bendOffset?: [dx,dz], shape?: "circle" | "octagon" | "square" | "star_gable", material, trimMaterial?, concavity?: 1.35 })\` — sweeps curved/whimsical witch-hat, spire, and pagoda roofs along a 3D spline spine.
+  - \`voxel.arch.facade({ from: [x1,y,z1], to: [x2,y,z2], facing?: "south"|"north"|"east"|"west", floors?: 2 | [{ height, bays?, hasShutters?, hasPlanter? }], floorHeight?: 5, plinthHeight?: 1, bayWidth?: 4, pattern?, centerDoor?: true, wallMaterial, pillarMaterial, trimMaterial, glassMaterial, doorMaterial, reliefDepth?: 1, addCornice?: true })\` — declarative CGA 2D split-grammar facade with projecting plinths, corner quoins, pilasters, recessed framed windows, paired double doors, and cornices.
+  - \`voxel.arch.placeWindow(pos, { width, height, facing, wallThickness?: 3, glassMaterial?, frameMaterial?, shutterMaterial?, arched?, planter? })\` — carves clean air opening through full wall thickness and places framed glass + sill/lintel.
+  - \`voxel.arch.placeDoor(pos, { width?: 1 | 2, facing, wallThickness?: 3, material?: "spruce_door", frameMaterial?, transomGlass? })\` — carves walkable doorway and places complete 2-block doors with paired \`hinge: "left"|"right"\` double doors.
+  - \`voxel.arch.staircase(from, to, { width?: 3, material, railingMaterial?, headroom?: 3, addLanternPosts? })\` — builds stairs with soffit under-stairs and automatically carves 3-block vertical headroom so floors connect walkably.
+  - \`voxel.arch.archway(pos, { width, height, depth?, facing, style?: "gothic"|"roman", material, trimMaterial? })\`, \`voxel.arch.fireplace(pos, { facing, width?, chimneyHeight?, material?, trimMaterial? })\`, \`voxel.arch.chandelier(ceilingPos, { chainLength?, radius?, lightMaterial? })\`
+  - Note: Compile-time Minecraft physics repair (\`voxel.arch.repairPhysics()\`) runs automatically after every script to solidify floating concrete powder, complete half-doors, and fix/chain detached torches & lanterns.
+- **Eroded Terrain, Footprint Grading & Botanical Ecosystem (\`voxel.terrain.*\`, \`voxel.flora.*\`)**:
+  - \`voxel.terrain.generate({ bounds, preset?: "rolling_hills" | "alpine" | "river_valley" | "coastal_cliffs" | "karst_peaks" | "mesa", amplitude?, ridgeWeight?, erosionIterations?, waterLevel?, snowLine?, seed? })\` — domain-warped fBm + ridged multifractal terrain sculpted by particle hydraulic & thermal erosion.
+  - \`voxel.terrain.gradeFootprint({ footprint?: [[x,z],...], bounds?, targetY?, blendRadius?: 6, supportStyle?: "auto" | "retaining_wall" | "stilts" | "embankment", padMaterial?, wallMaterial? })\` — levels building pads onto uneven hills with C1 Hermite embankments, buttressed masonry retaining walls, or waterfront timber stilts! Query exact ground height anytime via \`voxel.terrain.heightAt(x, z)\`.
+  - \`voxel.flora.tree(pos, { species?: "oak" | "cherry_blossom" | "ancient_pine" | "weeping_willow" | "spruce" | "birch" | "jungle_giant", height?, crownRadius?, lean?: [dx,dz], seed? })\` — 3D Space Colonization + Pipe-Model tapered bark branches, exposed roots, layered leaf clouds, and cherry blossom ground petals.
+  - \`voxel.flora.scatterPoisson({ bounds, minDist?: 5, maxCount?, items?: ["cherry_blossom", { kind: "bush", block: "flowering_azalea_leaves" }, { kind: "rock" }, { kind: "wildflower", block: "cornflower" }] })\` — Bridson blue-noise ecosystem scatter automatically avoiding building interiors.
+  - \`voxel.flora.drapeVines({ bounds?, targetElement?: "roof", density?: 0.35, maxLength?: 5 })\` — organic eave/wall vine & moss draping.
+  - \`voxel.flora.buildPath(from, to, { width?: 1.6, slopePenalty?: 11, palette?, addLanterns?: true })\` — slope-penalized geodesic A* curved stone path that automatically elevates into a parabolic arched bridge over rivers/water!
+- **Organic Sculpting, Twist-Free Splines & AO Weathering (\`voxel.sdf.*\`, \`voxel.curves.*\`, \`voxel.shade.*\`)**:
+  - \`voxel.sdf.*\`: \`sphere\`, \`box\`, \`fromBounds\`, \`roundBox\`, \`ellipsoid\`, \`capsule\`, \`taperedCapsule\`, \`cylinder\`, \`cone\`, \`torus\`, \`plane\`, \`smoothUnion(a, b, k?)\`, \`smoothSubtract\`, \`smoothIntersect\`, \`union\`, \`subtract\`, \`intersect\`, \`shell\`, \`mirrorX\`, \`mirrorZ\`, \`polarRepeat\`, \`rotateY\`, \`twist\`, \`displace\`, \`voxelize(node, { material, fitSubBlocks: true, hollow? })\`
+  - \`voxel.curves.*\`: \`sweepSpline({ points, radius, profile?: "circle"|"oval"|"ridged_oval"|"diamond"|"arch_rib"|"flat_deck", material, fitSubBlocks?: true })\`, \`decorateSpline({ points, spacing?, callback })\`
+  - \`voxel.shade.*\`: \`weather({ ramp, element?, bounds?, preserveSubBlocks?: true })\` (presets: \`"stone_weathered"\`, \`"stone_clean"\`, \`"deepslate_ancient"\`, \`"blackstone_gothic"\`, \`"jade_dragon"\`, \`"warm_sandstone"\`, \`"red_brick_aged"\`, \`"white_modern"\`, \`"dark_timber"\`, \`"copper_patina"\`, \`"terracotta_cliff"\`, \`"mossy_ruins"\`), \`autoLight({ minLight?: 8, fixture?: "lantern", bounds? })\`.`;
 
 export function createVoxelPromptSection() {
   return section("voxel-architect", async ({ conversationId, read }, context) => {
-    const state = await read.snapshot(VoxelSceneDoc, conversationId, context);
-    if (!state || (state.entries.length === 0 && (!state.modules || Object.keys(state.modules).length === 0))) {
-      return `${VOXEL_ARCHITECT_GUIDE}\n\n### Current Scene\nEmpty canvas (revision ${state?.revision ?? 0}).`;
+    const v2 = await read.snapshot(VoxelSceneStoreDoc, conversationId, context);
+
+    let revision = 0;
+    let lastDescription: string | undefined;
+    let canvas: CanvasSnapshot | undefined;
+    let modules: Readonly<Record<string, VoxelModule>> = {};
+    let moduleOrder: readonly string[] = [];
+
+    if (v2 && isStoreStatePopulated(v2)) {
+      revision = v2.revision;
+      lastDescription = v2.lastDescription;
+      canvas = v2.canvas;
+      modules = v2.modules ?? {};
+      moduleOrder = v2.moduleOrder ?? Object.keys(modules);
+    } else {
+      const legacy = await read.snapshot(VoxelSceneDoc, conversationId, context);
+      if (
+        legacy &&
+        (legacy.entries.length > 0 || (legacy.modules && Object.keys(legacy.modules).length > 0))
+      ) {
+        revision = legacy.revision;
+        lastDescription = legacy.lastDescription;
+        canvas = summarizeSceneEntries(legacy.entries);
+        modules = legacy.modules ?? {};
+        moduleOrder = legacy.moduleOrder ?? Object.keys(modules);
+      } else {
+        revision = v2?.revision ?? legacy?.revision ?? 0;
+      }
     }
 
-    const canvas = summarizeSceneEntries(state.entries);
-    const modules = state.modules ?? {};
-    const moduleOrder = state.moduleOrder ?? Object.keys(modules);
+    if (!canvas || (canvas.totalVoxels === 0 && Object.keys(modules).length === 0)) {
+      return `${VOXEL_ARCHITECT_GUIDE}\n\n### Current Scene\nEmpty canvas (revision ${revision}).`;
+    }
+
     const moduleLines = moduleOrder
       .map((id) => modules[id])
       .filter((mod): mod is NonNullable<typeof mod> => Boolean(mod))
@@ -92,11 +108,11 @@ export function createVoxelPromptSection() {
       VOXEL_ARCHITECT_GUIDE,
       "",
       "### Current Scene",
-      `Revision: ${state.revision} | Total blocks: ${canvas.totalVoxels} | World BBox: [${canvas.worldBBox.min.join(",")}] -> [${canvas.worldBBox.max.join(",")}]`,
-      ...(state.lastDescription ? [`Last change: ${state.lastDescription}`] : []),
+      `Revision: ${revision} | Total blocks: ${canvas.totalVoxels} | World BBox: [${canvas.worldBBox.min.join(",")}] -> [${canvas.worldBBox.max.join(",")}]`,
+      ...(lastDescription ? [`Last change: ${lastDescription}`] : []),
       ...(moduleLines.length > 0
         ? [
-            "Blueprint Modules (use `voxel_module` with `action: \"read\"` to inspect source before editing):",
+            'Blueprint Modules (use `voxel_module` with `action: "read"` to inspect source before editing):',
             ...moduleLines,
           ]
         : []),

@@ -1,25 +1,45 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { Type } from "typebox";
 import { defineTool } from "@eta/agent";
 import { VoxelSandbox } from "./sandbox.ts";
 import type { VoxelSandboxOptions } from "./sandbox.ts";
 import { defaultMaterialRegistry, MaterialRegistry } from "./materials.ts";
+import { lintVoxelScene, renderVoxelSlice2D } from "./linter.ts";
 import {
-  assembleSceneEntries,
+  decodeMinecraftBlueprint,
+  encodeLitematic,
+  encodeSpongeSchem,
+  type BlueprintFormat,
+} from "./io/index.ts";
+import {
   cloneModulesMap,
-  compileVoxelModule,
-  ensureModuleEntriesHydrated,
   normalizeModuleId,
   normalizeOffset,
   normalizeRotationY,
 } from "./modules.ts";
 import {
+  compressPackedBuffer,
+  decompressPackedBuffer,
+  evaluateModulePacked,
+  evaluateStoreStatePacked,
+  mergePackedLayers,
+} from "./packed-storage.ts";
+import {
   MAX_VOXEL_HISTORY,
-  VoxelSceneDoc,
-  cloneSceneEntries,
-  pushRevisionHistory,
-  summarizeSceneEntries,
+  VoxelSceneStoreDoc,
+  cloneCanvasSnapshot,
+  pushCompactRevisionHistory,
+  readActiveVoxelStoreState,
+  seedStoreDocIfMigrated,
 } from "./state.ts";
+import {
+  EMPTY_CANVAS_SNAPSHOT,
+  packSceneEntries,
+  unpackVoxelBuffer,
+  type VoxelSceneEntry,
+} from "../../../shared/voxel.ts";
 
 const ObjectOptions = { additionalProperties: false };
 
@@ -28,6 +48,7 @@ export const VOXEL_MODULE_TOOL_NAME = "voxel_module";
 export const VOXEL_INSPECT_TOOL_NAME = "voxel_inspect";
 export const VOXEL_UNDO_TOOL_NAME = "voxel_undo";
 export const VOXEL_MATERIALS_TOOL_NAME = "voxel_materials";
+export const VOXEL_BLUEPRINT_TOOL_NAME = "voxel_blueprint";
 
 const executeParameters = Type.Object(
   {
@@ -38,12 +59,14 @@ const executeParameters = Type.Object(
     }),
     description: Type.Optional(
       Type.String({
-        description: "Short human-readable summary of this build or edit step (stored in undo history).",
+        description:
+          "Short human-readable summary of this build or edit step (stored in undo history).",
       }),
     ),
     clearFirst: Type.Optional(
       Type.Boolean({
-        description: "If true, clears the existing scene and all modules before running the script.",
+        description:
+          "If true, clears the existing scene and all modules before running the script.",
       }),
     ),
   },
@@ -114,6 +137,31 @@ const inspectParameters = Type.Object(
         description: "If true, includes recent undoable revision history.",
       }),
     ),
+    runLint: Type.Optional(
+      Type.Boolean({
+        description:
+          "If true, runs 3D topological & architectural diagnostics (floating blocks, roof leaks, obstructed doors, stair headroom, walkable floor reachability).",
+      }),
+    ),
+    sliceAxis: Type.Optional(
+      Type.Union([Type.Literal("y"), Type.Literal("x"), Type.Literal("z")], {
+        description:
+          "Optional 2D coordinate-labeled slice axis: 'y' for horizontal floor plan, 'x' or 'z' for vertical architectural cross-section.",
+      }),
+    ),
+    sliceCoord: Type.Optional(
+      Type.Number({
+        description:
+          "Coordinate along `sliceAxis` (e.g. floor Y+1 or center X/Z). Providing `sliceCoord` without `sliceAxis` defaults to horizontal floor slice 'y'.",
+      }),
+    ),
+    maxSliceSize: Type.Optional(
+      Type.Number({
+        minimum: 16,
+        maximum: 120,
+        description: "Maximum 2D slice grid width/height before stride downsampling (default 64).",
+      }),
+    ),
   },
   ObjectOptions,
 );
@@ -130,7 +178,8 @@ const undoParameters = Type.Object(
     ),
     clearAll: Type.Optional(
       Type.Boolean({
-        description: "If true, clears the entire scene and all modules (this action itself is recorded in undo history).",
+        description:
+          "If true, clears the entire scene and all modules (this action itself is recorded in undo history).",
       }),
     ),
   },
@@ -166,17 +215,99 @@ const materialsParameters = Type.Object(
   ObjectOptions,
 );
 
+const blueprintParameters = Type.Object(
+  {
+    action: Type.Union([Type.Literal("export"), Type.Literal("import")]),
+    filePath: Type.String({
+      minLength: 1,
+      description:
+        "Target or source file path ending in `.schem` (Sponge Schematic v2/v3) or `.litematic` (Litematica blueprint).",
+    }),
+    format: Type.Optional(
+      Type.Union([Type.Literal("schem"), Type.Literal("litematic")], {
+        description: "Optional explicit format (inferred from file extension when omitted).",
+      }),
+    ),
+    name: Type.Optional(
+      Type.String({
+        description: "Optional blueprint title stored in Metadata when exporting.",
+      }),
+    ),
+    author: Type.Optional(
+      Type.String({
+        description: "Optional author stored in Metadata when exporting (default 'Chisel').",
+      }),
+    ),
+    description: Type.Optional(
+      Type.String({
+        description: "Optional description stored in Metadata or undo history.",
+      }),
+    ),
+    clearFirst: Type.Optional(
+      Type.Boolean({
+        description:
+          "When importing, if true, replaces the current scene instead of merging onto it (default false).",
+      }),
+    ),
+    offset: Type.Optional(
+      Type.Array(Type.Number(), {
+        minItems: 3,
+        maxItems: 3,
+        description: "Optional world placement offset [x, y, z] applied when importing.",
+      }),
+    ),
+    elementPrefix: Type.Optional(
+      Type.String({
+        description:
+          "Optional element/group prefix applied to imported regions so multiple imported blueprints stay cleanly separated.",
+      }),
+    ),
+  },
+  ObjectOptions,
+);
+
 export type VoxelToolsOptions = {
   readonly sandbox?: VoxelSandboxOptions;
   readonly materialRegistry?: MaterialRegistry;
   readonly maxHistory?: number;
+  readonly cwd?: string;
+  readonly deniedRoots?: ReadonlyArray<string>;
 };
+
+function resolveBlueprintPath(
+  rawPath: string,
+  cwd: string,
+  deniedRoots: ReadonlyArray<string>,
+): string {
+  const trimmed = rawPath.trim();
+  const expanded =
+    trimmed.startsWith("~/") && process.env.HOME
+      ? join(process.env.HOME, trimmed.slice(2))
+      : trimmed;
+  const resolved = resolve(cwd, expanded);
+  for (const denied of deniedRoots) {
+    const cleanDenied = resolve(denied);
+    if (resolved === cleanDenied || resolved.startsWith(`${cleanDenied}/`)) {
+      throw new Error(`Access to protected path "${rawPath}" is not permitted.`);
+    }
+  }
+  return resolved;
+}
+
+function inferBlueprintFormat(filePath: string, explicit?: BlueprintFormat): BlueprintFormat {
+  if (explicit === "schem" || explicit === "litematic") return explicit;
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".litematic") return "litematic";
+  return "schem";
+}
 
 export function createVoxelTools(options: VoxelToolsOptions = {}) {
   const registry =
     options.materialRegistry ?? options.sandbox?.materialRegistry ?? defaultMaterialRegistry;
   const sandbox = new VoxelSandbox({ ...options.sandbox, materialRegistry: registry });
   const maxHistory = options.maxHistory ?? MAX_VOXEL_HISTORY;
+  const baseCwd = options.cwd ?? process.cwd();
+  const deniedRoots = options.deniedRoots ?? [];
 
   const moduleTool = defineTool({
     name: VOXEL_MODULE_TOOL_NAME,
@@ -187,7 +318,12 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
     executionMode: "sequential",
     execute: async (args, api, context) => {
       if (args.action === "list") {
-        const state = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
+        const { state } = await readActiveVoxelStoreState(
+          api,
+          api.conversationId,
+          sandbox,
+          context,
+        );
         const modules = state?.modules ?? {};
         const order = state?.moduleOrder ?? Object.keys(modules);
         const list = order
@@ -232,7 +368,12 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
       const moduleId = normalizeModuleId(args.moduleId);
 
       if (args.action === "read") {
-        const state = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
+        const { state } = await readActiveVoxelStoreState(
+          api,
+          api.conversationId,
+          sandbox,
+          context,
+        );
         const mod = state?.modules?.[moduleId];
         if (!mod) {
           return {
@@ -271,6 +412,12 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
       }
 
       const now = api.now();
+      const { state: current, migratedFromLegacy } = await readActiveVoxelStoreState(
+        api,
+        api.conversationId,
+        sandbox,
+        context,
+      );
 
       if (args.action === "upsert") {
         if (!args.script || !args.script.trim()) {
@@ -285,7 +432,6 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           };
         }
 
-        const current = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
         const existing = current?.modules?.[moduleId];
         const offset = normalizeOffset(args.offset, existing?.transform.offset ?? [0, 0, 0]);
         const rotationY =
@@ -297,16 +443,26 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           existing?.description ||
           `${existing ? "Update" : "Create"} module "${moduleId}"`;
 
-        const compiled = compileVoxelModule(sandbox, moduleId, args.script, { offset, rotationY }, {
-          name: args.name ?? existing?.name ?? moduleId,
-          description,
-          updatedAt: now,
-        });
+        // Always execute fresh on explicit upsert so syntax/material diagnostics & logs are reported accurately
+        const compiled = evaluateModulePacked(
+          sandbox,
+          moduleId,
+          args.script,
+          { offset, rotationY },
+          {
+            name: args.name ?? existing?.name ?? moduleId,
+            description,
+            updatedAt: now,
+          },
+          true,
+        );
 
         const committed = await api.commit(async (tx) => {
-          const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
-          if (doc.revision > 0 || doc.entries.length > 0) {
-            pushRevisionHistory(
+          const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+          seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+          if (doc.revision > 0 || doc.canvas.totalVoxels > 0) {
+            pushCompactRevisionHistory(
               doc,
               doc.lastDescription ?? "Previous state",
               doc.updatedAt || now,
@@ -314,22 +470,27 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
             );
           }
 
-          const hasExistingModules = Boolean(doc.modules && Object.keys(doc.modules).length > 0);
-          if (!hasExistingModules && doc.entries.length > 0 && !doc.baseEntries) {
-            doc.baseEntries = cloneSceneEntries(doc.entries);
-          }
-
-          const nextModules = { ...(doc.modules ?? {}), [moduleId]: compiled.module };
-          const nextOrder = doc.moduleOrder ? [...doc.moduleOrder] : Object.keys(doc.modules ?? {});
+          const nextModules = {
+            ...(cloneModulesMap(doc.modules) ?? {}),
+            [moduleId]: compiled.module,
+          };
+          const nextOrder = doc.moduleOrder
+            ? [...doc.moduleOrder]
+            : Object.keys(doc.modules ?? {});
           if (!nextOrder.includes(moduleId)) nextOrder.push(moduleId);
 
-          const nextModuleEntries = ensureModuleEntriesHydrated(doc, sandbox);
-          nextModuleEntries[moduleId] = compiled.worldEntries;
+          const evaluated = evaluateStoreStatePacked(
+            {
+              packedBase: doc.packedBase,
+              modules: nextModules,
+              moduleOrder: nextOrder,
+            },
+            sandbox,
+          );
 
           doc.modules = nextModules;
           doc.moduleOrder = nextOrder;
-          doc.moduleEntries = nextModuleEntries;
-          doc.entries = assembleSceneEntries(doc.baseEntries ?? [], nextOrder, nextModuleEntries);
+          doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
           doc.revision += 1;
           doc.lastScript = compiled.module.script;
           doc.lastDescription = description;
@@ -337,7 +498,7 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
 
           return {
             revision: doc.revision,
-            canvas: summarizeSceneEntries(doc.entries),
+            canvas: evaluated.canvas,
           };
         }, context);
 
@@ -366,7 +527,6 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
       }
 
       if (args.action === "move") {
-        const current = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
         const existing = current?.modules?.[moduleId];
         if (!existing) {
           return {
@@ -392,36 +552,53 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           args.description?.trim() ||
           `Move module "${moduleId}" to [${offset.join(",")}]${rotationY ? ` (rotY=${rotationY}°)` : ""}`;
 
-        const compiled = compileVoxelModule(sandbox, moduleId, existing.script, { offset, rotationY }, {
-          name: existing.name,
-          description: existing.description,
-          updatedAt: now,
-        });
+        // Hits localScriptCache directly — transforms coordinates in < 0.5 ms without re-running JS sandbox!
+        const compiled = evaluateModulePacked(
+          sandbox,
+          moduleId,
+          existing.script,
+          { offset, rotationY },
+          {
+            name: existing.name,
+            description: existing.description,
+            updatedAt: now,
+          },
+        );
 
         const committed = await api.commit(async (tx) => {
-          const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
-          pushRevisionHistory(
+          const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+          seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+          pushCompactRevisionHistory(
             doc,
             doc.lastDescription ?? "Previous state",
             doc.updatedAt || now,
             maxHistory,
           );
-          const nextModules = { ...(doc.modules ?? {}), [moduleId]: compiled.module };
+          const nextModules = {
+            ...(cloneModulesMap(doc.modules) ?? {}),
+            [moduleId]: compiled.module,
+          };
           const nextOrder = doc.moduleOrder ? [...doc.moduleOrder] : Object.keys(nextModules);
-          const nextModuleEntries = ensureModuleEntriesHydrated(doc, sandbox);
-          nextModuleEntries[moduleId] = compiled.worldEntries;
+          const evaluated = evaluateStoreStatePacked(
+            {
+              packedBase: doc.packedBase,
+              modules: nextModules,
+              moduleOrder: nextOrder,
+            },
+            sandbox,
+          );
 
           doc.modules = nextModules;
           doc.moduleOrder = nextOrder;
-          doc.moduleEntries = nextModuleEntries;
-          doc.entries = assembleSceneEntries(doc.baseEntries ?? [], nextOrder, nextModuleEntries);
+          doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
           doc.revision += 1;
           doc.lastDescription = description;
           doc.updatedAt = now;
 
           return {
             revision: doc.revision,
-            canvas: summarizeSceneEntries(doc.entries),
+            canvas: evaluated.canvas,
           };
         }, context);
 
@@ -445,7 +622,6 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
       }
 
       // action === "delete"
-      const current = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
       if (!current?.modules?.[moduleId]) {
         return {
           isError: true,
@@ -463,32 +639,44 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
 
       const description = args.description?.trim() || `Delete module "${moduleId}"`;
       const committed = await api.commit(async (tx) => {
-        const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
-        pushRevisionHistory(
+        const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+        seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+        pushCompactRevisionHistory(
           doc,
           doc.lastDescription ?? "Previous state",
           doc.updatedAt || now,
           maxHistory,
         );
-        const nextModules = { ...(doc.modules ?? {}) };
+        const nextModules = cloneModulesMap(doc.modules) ?? {};
         delete nextModules[moduleId];
         const nextOrder = (doc.moduleOrder ?? Object.keys(doc.modules ?? {})).filter(
           (id) => id !== moduleId,
         );
-        const nextModuleEntries = ensureModuleEntriesHydrated(doc, sandbox);
-        delete nextModuleEntries[moduleId];
+        const evaluated = evaluateStoreStatePacked(
+          {
+            packedBase: doc.packedBase,
+            modules: nextModules,
+            moduleOrder: nextOrder,
+          },
+          sandbox,
+        );
 
-        doc.modules = nextModules;
-        doc.moduleOrder = nextOrder;
-        doc.moduleEntries = nextModuleEntries;
-        doc.entries = assembleSceneEntries(doc.baseEntries ?? [], nextOrder, nextModuleEntries);
+        if (Object.keys(nextModules).length > 0) {
+          doc.modules = nextModules;
+          doc.moduleOrder = nextOrder;
+        } else {
+          delete doc.modules;
+          delete doc.moduleOrder;
+        }
+        doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
         doc.revision += 1;
         doc.lastDescription = description;
         doc.updatedAt = now;
 
         return {
           revision: doc.revision,
-          canvas: summarizeSceneEntries(doc.entries),
+          canvas: evaluated.canvas,
         };
       }, context);
 
@@ -515,33 +703,44 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
     replay: "unsafe",
     executionMode: "sequential",
     execute: async (args, api, context) => {
-      const current = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
-      const baseEntries = args.clearFirst ? [] : (current?.entries ?? []);
-      const result = sandbox.execute(args.script, baseEntries);
+      const { state: current, migratedFromLegacy } = await readActiveVoxelStoreState(
+        api,
+        api.conversationId,
+        sandbox,
+        context,
+      );
+      const currentEvaluated = args.clearFirst
+        ? undefined
+        : evaluateStoreStatePacked(current, sandbox);
+      const initialEntries = currentEvaluated ? unpackVoxelBuffer(currentEvaluated.packed) : [];
+      const result = sandbox.execute(args.script, initialEntries);
+      const packedResult = packSceneEntries(result.entries);
+      const compressedResult = compressPackedBuffer(packedResult);
+
       const description =
         args.description?.trim() || (args.clearFirst ? "Rebuild scene" : "Update scene");
       const now = api.now();
 
       const nextRevision = await api.commit(async (tx) => {
-        const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
-        if (doc.revision > 0 || doc.entries.length > 0) {
-          pushRevisionHistory(
+        const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+        seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+        if (doc.revision > 0 || doc.canvas.totalVoxels > 0) {
+          pushCompactRevisionHistory(
             doc,
             doc.lastDescription ?? "Previous state",
             doc.updatedAt || now,
             maxHistory,
           );
         }
-        if (args.clearFirst) {
-          delete doc.modules;
-          delete doc.moduleOrder;
-          delete doc.moduleEntries;
-          delete doc.baseEntries;
-        } else if (!doc.modules || Object.keys(doc.modules).length === 0) {
-          doc.baseEntries = result.entries;
-        }
+        // `voxel_execute` operates directly on the unified world buffer, baking the result into `packedBase`
+        delete doc.modules;
+        delete doc.moduleOrder;
+        if (compressedResult) doc.packedBase = compressedResult;
+        else delete doc.packedBase;
+
+        doc.canvas = cloneCanvasSnapshot(result.canvas);
         doc.revision += 1;
-        doc.entries = result.entries;
         doc.lastScript = result.rawScript;
         doc.lastDescription = description;
         doc.updatedAt = now;
@@ -575,14 +774,27 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
   const inspectTool = defineTool({
     name: VOXEL_INSPECT_TOOL_NAME,
     description:
-      "Inspect the current Minecraft voxel scene: total blocks, bounding box, modules, named elements, per-element material counts, and optional undo history.",
+      "Inspect and verify the current Minecraft voxel scene: total blocks, bounding box, modules, named elements, optional 3D topological & walkability linter (`runLint: true`), and optional 2D coordinate-labeled floor plan or cross-section slice (`sliceAxis`, `sliceCoord`).",
     parameters: inspectParameters,
     replay: "safe",
     executionMode: "parallel",
     execute: async (args, api, context) => {
-      const state = await api.snapshot(VoxelSceneDoc, api.conversationId, context);
-      const entries = state?.entries ?? [];
-      const canvas = summarizeSceneEntries(entries);
+      const { state } = await readActiveVoxelStoreState(
+        api,
+        api.conversationId,
+        sandbox,
+        context,
+      );
+      const canvas = state?.canvas ?? EMPTY_CANVAS_SNAPSHOT;
+      const needsEvaluatedGeometry =
+        Boolean(args.element) ||
+        Boolean(args.runLint) ||
+        args.sliceAxis !== undefined ||
+        args.sliceCoord !== undefined;
+
+      const evaluated = needsEvaluatedGeometry
+        ? evaluateStoreStatePacked(state, sandbox)
+        : undefined;
 
       let elementDetail:
         | {
@@ -593,7 +805,7 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           }
         | undefined;
 
-      if (args.element) {
+      if (args.element && evaluated) {
         const target = args.element.trim();
         const elementInfo = canvas.elements.find((el) => el.name === target);
         if (!elementInfo) {
@@ -611,9 +823,20 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           };
         }
         const materialCounts: Record<string, number> = {};
-        for (const entry of entries) {
-          if (entry.element === target) {
-            materialCounts[entry.type] = (materialCounts[entry.type] ?? 0) + 1;
+        const { packed } = evaluated;
+        const targetElIdx = packed.elements.indexOf(target);
+        if (targetElIdx >= 0) {
+          const counts = new Int32Array(packed.palette.length);
+          for (let i = 0; i < packed.count; i++) {
+            if (packed.elementIds[i] === targetElIdx) {
+              const p = packed.paletteIds[i]!;
+              counts[p] = counts[p]! + 1;
+            }
+          }
+          for (let p = 0; p < packed.palette.length; p++) {
+            if (counts[p]! > 0) {
+              materialCounts[packed.palette[p]!] = counts[p]!;
+            }
           }
         }
         elementDetail = {
@@ -647,12 +870,62 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           }))
         : undefined;
 
+      const unpackedForAnalysis =
+        evaluated &&
+        (Boolean(args.runLint) || args.sliceAxis !== undefined || args.sliceCoord !== undefined)
+          ? unpackVoxelBuffer(evaluated.packed)
+          : undefined;
+
+      const lint =
+        args.runLint && unpackedForAnalysis ? lintVoxelScene(unpackedForAnalysis) : undefined;
+      const slice2D =
+        (args.sliceAxis !== undefined || args.sliceCoord !== undefined) && unpackedForAnalysis
+          ? renderVoxelSlice2D(unpackedForAnalysis, {
+              axis: args.sliceAxis ?? "y",
+              coord: args.sliceCoord,
+              maxGridSize: args.maxSliceSize,
+            })
+          : undefined;
+
       const payload = {
         revision: state?.revision ?? 0,
         lastDescription: state?.lastDescription ?? null,
         canvas,
         ...(moduleSummaries.length > 0 ? { modules: moduleSummaries } : {}),
         ...(elementDetail ? { elementDetail } : {}),
+        ...(lint
+          ? {
+              lint: {
+                passed: lint.passed,
+                summary: lint.summary,
+                totalVoxels: lint.totalVoxels,
+                groundedVoxels: lint.groundedVoxels,
+                floatingVoxelCount: lint.floatingVoxelCount,
+                floatingClusters: [...lint.floatingClusters],
+                roofLeakCount: lint.roofLeakCount,
+                roofLeaks: [...lint.roofLeaks],
+                doorIssues: [...lint.doorIssues],
+                stairHeadroomIssues: [...lint.stairHeadroomIssues],
+                walkableFloorCells: lint.walkableFloorCells,
+                unreachableDoors: lint.unreachableDoors.map((d) => [d[0], d[1], d[2]]),
+              },
+            }
+          : {}),
+        ...(slice2D
+          ? {
+              slice2D: {
+                axis: slice2D.axis,
+                coord: slice2D.coord,
+                stride: slice2D.stride,
+                horizontalAxis: slice2D.horizontalAxis,
+                verticalAxis: slice2D.verticalAxis,
+                rangeH: [slice2D.rangeH[0], slice2D.rangeH[1]],
+                rangeV: [slice2D.rangeV[0], slice2D.rangeV[1]],
+                legend: { ...slice2D.legend },
+                grid: slice2D.grid,
+              },
+            }
+          : {}),
         ...(history ? { history } : {}),
       };
 
@@ -673,11 +946,24 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
     executionMode: "sequential",
     execute: async (args, api, context) => {
       const now = api.now();
+      const { migratedFromLegacy } = await readActiveVoxelStoreState(
+        api,
+        api.conversationId,
+        sandbox,
+        context,
+      );
+
       if (args.clearAll) {
         const result = await api.commit(async (tx) => {
-          const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
-          if (doc.entries.length > 0 || (doc.modules && Object.keys(doc.modules).length > 0)) {
-            pushRevisionHistory(
+          const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+          seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+          if (
+            doc.canvas.totalVoxels > 0 ||
+            Boolean(doc.packedBase) ||
+            (doc.modules && Object.keys(doc.modules).length > 0)
+          ) {
+            pushCompactRevisionHistory(
               doc,
               doc.lastDescription ?? "Before clear",
               doc.updatedAt || now,
@@ -685,14 +971,13 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
             );
           }
           doc.revision += 1;
-          doc.entries = [];
-          delete doc.baseEntries;
+          delete doc.packedBase;
           delete doc.modules;
           delete doc.moduleOrder;
-          delete doc.moduleEntries;
+          doc.canvas = cloneCanvasSnapshot(EMPTY_CANVAS_SNAPSHOT);
           doc.lastDescription = "Cleared scene";
           doc.updatedAt = now;
-          return { revision: doc.revision, canvas: summarizeSceneEntries(doc.entries) };
+          return { revision: doc.revision, canvas: doc.canvas };
         }, context);
 
         const details: JsonValue = {
@@ -702,14 +987,18 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
           canvas: result.canvas,
         };
         return {
-          output: [{ type: "text" as const, text: JSON.stringify({ status: "cleared", ...result }) }],
+          output: [
+            { type: "text" as const, text: JSON.stringify({ status: "cleared", ...result }) },
+          ],
           details,
         };
       }
 
       const steps = Math.max(1, Math.floor(args.steps ?? 1));
       const outcome = await api.commit(async (tx) => {
-        const doc = await tx.doc(VoxelSceneDoc, api.conversationId);
+        const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+        seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
         if (doc.history.length === 0) {
           return { reverted: false as const, reason: "No previous revision available to undo." };
         }
@@ -718,25 +1007,36 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
         for (let i = 0; i < popCount; i++) {
           restored = doc.history.pop()!;
         }
+
         doc.revision = restored.revision;
-        doc.entries = cloneSceneEntries(restored.entries);
-        if (restored.baseEntries) doc.baseEntries = cloneSceneEntries(restored.baseEntries);
-        else delete doc.baseEntries;
+        if (restored.packedBase) doc.packedBase = restored.packedBase;
+        else delete doc.packedBase;
+
         const restoredModules = cloneModulesMap(restored.modules);
         if (restoredModules) doc.modules = restoredModules;
         else delete doc.modules;
+
         if (restored.moduleOrder) doc.moduleOrder = [...restored.moduleOrder];
         else delete doc.moduleOrder;
-        // Lazily recompiled on next module edit to keep undo history compact.
-        delete doc.moduleEntries;
+
+        const evaluated = evaluateStoreStatePacked(
+          {
+            packedBase: restored.packedBase,
+            modules: restoredModules,
+            moduleOrder: restored.moduleOrder,
+          },
+          sandbox,
+        );
+        doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
         doc.lastDescription = restored.description;
         doc.updatedAt = now;
+
         return {
           reverted: true as const,
           revertedSteps: popCount,
           revision: doc.revision,
           description: doc.lastDescription,
-          canvas: summarizeSceneEntries(doc.entries),
+          canvas: evaluated.canvas,
         };
       }, context);
 
@@ -756,7 +1056,9 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
         canvas: outcome.canvas,
       };
       return {
-        output: [{ type: "text" as const, text: JSON.stringify({ status: "reverted", ...details }) }],
+        output: [
+          { type: "text" as const, text: JSON.stringify({ status: "reverted", ...details }) },
+        ],
         details,
       };
     },
@@ -829,12 +1131,182 @@ export function createVoxelTools(options: VoxelToolsOptions = {}) {
     },
   });
 
+  const blueprintTool = defineTool({
+    name: VOXEL_BLUEPRINT_TOOL_NAME,
+    description:
+      "Natively import or export Minecraft binary blueprint files (`.schem` Sponge v2/v3 for WorldEdit/Axiom and `.litematic` for Litematica) with full BlockState preservation and multi-region support.",
+    parameters: blueprintParameters,
+    replay: "unsafe",
+    executionMode: "sequential",
+    execute: async (args, api, context) => {
+      const targetPath = resolveBlueprintPath(args.filePath, baseCwd, deniedRoots);
+
+      if (args.action === "export") {
+        const { state } = await readActiveVoxelStoreState(
+          api,
+          api.conversationId,
+          sandbox,
+          context,
+        );
+        const evaluated = evaluateStoreStatePacked(state, sandbox);
+        if (evaluated.packed.count === 0) {
+          return {
+            isError: true,
+            output: [
+              {
+                type: "text" as const,
+                text: JSON.stringify({ error: "Cannot export an empty voxel scene (0 blocks)." }),
+              },
+            ],
+          };
+        }
+
+        const entries = unpackVoxelBuffer(evaluated.packed);
+        const format = inferBlueprintFormat(targetPath, args.format);
+        const bytes =
+          format === "litematic"
+            ? encodeLitematic(entries, {
+                name: args.name ?? state?.lastDescription ?? "Chisel Blueprint",
+                author: args.author ?? "Chisel",
+                description: args.description,
+              })
+            : encodeSpongeSchem(entries, {
+                name: args.name ?? state?.lastDescription ?? "Chisel Build",
+                author: args.author ?? "Chisel",
+                description: args.description,
+              });
+
+        await mkdir(dirname(targetPath), { recursive: true });
+        await writeFile(targetPath, bytes);
+
+        const payload = {
+          status: "exported" as const,
+          action: "export" as const,
+          format,
+          filePath: targetPath,
+          byteSize: bytes.byteLength,
+          voxelCount: entries.length,
+          revision: state?.revision ?? 0,
+        };
+        const details: JsonValue = { kind: "voxel_blueprint", ...payload };
+        return {
+          output: [{ type: "text" as const, text: JSON.stringify(payload) }],
+          details,
+        };
+      }
+
+      // action === "import"
+      const rawBytes = new Uint8Array(await readFile(targetPath));
+      const decoded = decodeMinecraftBlueprint(
+        rawBytes,
+        args.format ? `.${args.format}` : targetPath,
+        registry,
+      );
+      const [ox, oy, oz] = normalizeOffset(args.offset, [0, 0, 0]);
+      const prefix = args.elementPrefix?.trim();
+
+      const shiftedEntries: VoxelSceneEntry[] = decoded.entries.map((e) => ({
+        ...e,
+        x: e.x + ox,
+        y: e.y + oy,
+        z: e.z + oz,
+        element: prefix ? `${prefix}/${e.element}` : e.element,
+      }));
+      const importedPacked = packSceneEntries(shiftedEntries);
+
+      const now = api.now();
+      const description =
+        args.description?.trim() ||
+        `Import ${decoded.format} "${decoded.name}" (${shiftedEntries.length} blocks)`;
+
+      const { migratedFromLegacy } = await readActiveVoxelStoreState(
+        api,
+        api.conversationId,
+        sandbox,
+        context,
+      );
+
+      const committed = await api.commit(async (tx) => {
+        const doc = await tx.doc(VoxelSceneStoreDoc, api.conversationId);
+        seedStoreDocIfMigrated(doc, migratedFromLegacy);
+
+        if (doc.revision > 0 || doc.canvas.totalVoxels > 0) {
+          pushCompactRevisionHistory(
+            doc,
+            doc.lastDescription ?? "Previous state",
+            doc.updatedAt || now,
+            maxHistory,
+          );
+        }
+
+        let nextPackedBase: string | undefined;
+        if (args.clearFirst) {
+          delete doc.modules;
+          delete doc.moduleOrder;
+          nextPackedBase = compressPackedBuffer(importedPacked);
+        } else {
+          const prevBase = decompressPackedBuffer(doc.packedBase);
+          const mergedBase =
+            prevBase.count > 0 ? mergePackedLayers([prevBase, importedPacked]) : importedPacked;
+          nextPackedBase = compressPackedBuffer(mergedBase);
+        }
+
+        if (nextPackedBase) doc.packedBase = nextPackedBase;
+        else delete doc.packedBase;
+
+        const evaluated = evaluateStoreStatePacked(
+          {
+            packedBase: nextPackedBase,
+            modules: doc.modules,
+            moduleOrder: doc.moduleOrder,
+          },
+          sandbox,
+        );
+        doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
+        doc.revision += 1;
+        doc.lastDescription = description;
+        doc.updatedAt = now;
+        return {
+          revision: doc.revision,
+          canvas: evaluated.canvas,
+        };
+      }, context);
+
+      const payload = {
+        status: "imported" as const,
+        action: "import" as const,
+        format: decoded.format,
+        filePath: targetPath,
+        name: decoded.name,
+        ...(decoded.author ? { author: decoded.author } : {}),
+        size: [decoded.size[0], decoded.size[1], decoded.size[2]],
+        importedVoxels: shiftedEntries.length,
+        regions: decoded.regionNames,
+        revision: committed.revision,
+        canvas: committed.canvas,
+      };
+      const details: JsonValue = { kind: "voxel_blueprint", ...payload };
+      return {
+        output: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        details,
+      };
+    },
+  });
+
   return {
     moduleTool,
     executeTool,
     inspectTool,
     undoTool,
     materialsTool,
-    all: [moduleTool, executeTool, inspectTool, undoTool, materialsTool] as const,
+    blueprintTool,
+    all: [
+      moduleTool,
+      executeTool,
+      inspectTool,
+      undoTool,
+      materialsTool,
+      blueprintTool,
+    ] as const,
   };
 }

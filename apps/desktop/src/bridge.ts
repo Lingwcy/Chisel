@@ -63,6 +63,11 @@ export interface AgentBridge {
   /** Preserve retry policy as data across Electron contextBridge, not a thrown Error. */
   openThreadReply?(id: string): Promise<CommandReply<SessionResponse>>;
   voxelScene?(id: string): Promise<VoxelSceneSnapshot | null>;
+  exportVoxelBlueprint?(
+    id: string,
+    format: "schem" | "litematic",
+  ): Promise<{ canceled: boolean; filePath?: string; voxelCount?: number }>;
+  importVoxelBlueprint?(id: string, clearFirst?: boolean): Promise<VoxelSceneSnapshot | null>;
   operation(id: string, operationId: string): Promise<OperationResult>;
   configureSandbox(id: string, mode: SandboxMode): Promise<SessionResponse>;
   configureThread(

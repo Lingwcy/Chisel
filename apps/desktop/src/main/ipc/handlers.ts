@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { basename } from "node:path";
 import { Schema } from "effect";
 import { CoreError } from "@eta/core/service/errors";
 import type { createAppearanceController } from "../platform/appearance.ts";
@@ -204,6 +205,59 @@ export function registerDesktopIpc({
     commandReply(async () => {
       const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
       return result.canceled ? null : (result.filePaths[0] ?? null);
+    }),
+  );
+
+  // 导出 Minecraft 原生体素蓝图 (.schem / .litematic)
+  ipcMain.handle("eta:voxel-export", (_event, rawId: unknown, rawFormat: unknown) =>
+    commandReply(async () => {
+      const id = sessionId(rawId);
+      const format = rawFormat === "litematic" ? "litematic" : "schem";
+      const exported = await service().exportVoxelBlueprint(id, format);
+      const filter =
+        format === "litematic"
+          ? { name: "Litematica Blueprint (.litematic)", extensions: ["litematic"] }
+          : { name: "Sponge Schematic (.schem)", extensions: ["schem"] };
+      const saveResult = await dialog.showSaveDialog({
+        defaultPath: exported.defaultFileName,
+        filters: [filter],
+      });
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { canceled: true as const };
+      }
+      await writeFile(saveResult.filePath, exported.bytes);
+      return {
+        canceled: false as const,
+        filePath: saveResult.filePath,
+        voxelCount: exported.voxelCount,
+      };
+    }),
+  );
+
+  // 导入 Minecraft 原生体素蓝图 (.schem / .litematic)
+  ipcMain.handle("eta:voxel-import", (_event, rawId: unknown, rawClearFirst: unknown) =>
+    commandReply(async () => {
+      const id = sessionId(rawId);
+      const openResult = await dialog.showOpenDialog({
+        properties: ["openFile"],
+        filters: [
+          {
+            name: "Minecraft Blueprints (.schem, .litematic)",
+            extensions: ["schem", "litematic", "schematic"],
+          },
+        ],
+      });
+      if (openResult.canceled || !openResult.filePaths[0]) {
+        return null;
+      }
+      const filePath = openResult.filePaths[0];
+      const bytes = new Uint8Array(await readFile(filePath));
+      return service().importVoxelBlueprint(
+        id,
+        bytes,
+        basename(filePath),
+        rawClearFirst === true,
+      );
     }),
   );
 }

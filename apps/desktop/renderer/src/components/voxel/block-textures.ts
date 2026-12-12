@@ -94,9 +94,81 @@ const SPECIAL_BLOCKS: Readonly<Record<string, BlockTextureSpec>> = {
   carved_pumpkin: { top: "pumpkin_top", side: "carved_pumpkin", bottom: "pumpkin_top" },
   melon: { top: "melon_top", side: "melon_side", bottom: "melon_top" },
   campfire: { top: "campfire_log_lit", side: "campfire_log_lit", bottom: "oak_log" },
+  soul_campfire: { top: "soul_campfire_log_lit", side: "soul_campfire_log_lit", bottom: "oak_log" },
   lantern: { top: "lantern", side: "lantern", bottom: "lantern" },
   soul_lantern: { top: "soul_lantern", side: "soul_lantern", bottom: "soul_lantern" },
+  chain: { top: "iron_chain", side: "iron_chain", bottom: "iron_chain" },
+  iron_chain: { top: "iron_chain", side: "iron_chain", bottom: "iron_chain" },
+  deepslate: { top: "deepslate_top", side: "deepslate", bottom: "deepslate_top" },
+  reinforced_deepslate: {
+    top: "reinforced_deepslate_top",
+    side: "reinforced_deepslate_side",
+    bottom: "reinforced_deepslate_bottom",
+  },
+  blackstone: { top: "blackstone_top", side: "blackstone", bottom: "blackstone_top" },
+  basalt: { top: "basalt_top", side: "basalt_side", bottom: "basalt_top" },
+  polished_basalt: {
+    top: "polished_basalt_top",
+    side: "polished_basalt_side",
+    bottom: "polished_basalt_top",
+  },
+  bone_block: { top: "bone_block_top", side: "bone_block_side", bottom: "bone_block_top" },
+  purpur_pillar: { top: "purpur_pillar_top", side: "purpur_pillar", bottom: "purpur_pillar_top" },
+  ochre_froglight: {
+    top: "ochre_froglight_top",
+    side: "ochre_froglight_side",
+    bottom: "ochre_froglight_top",
+  },
+  verdant_froglight: {
+    top: "verdant_froglight_top",
+    side: "verdant_froglight_side",
+    bottom: "verdant_froglight_top",
+  },
+  pearlescent_froglight: {
+    top: "pearlescent_froglight_top",
+    side: "pearlescent_froglight_side",
+    bottom: "pearlescent_froglight_top",
+  },
+  chiseled_tuff: { top: "chiseled_tuff_top", side: "chiseled_tuff", bottom: "chiseled_tuff_top" },
+  chiseled_tuff_bricks: {
+    top: "chiseled_tuff_bricks_top",
+    side: "chiseled_tuff_bricks",
+    bottom: "chiseled_tuff_bricks_top",
+  },
+  chiseled_bookshelf: {
+    top: "chiseled_bookshelf_top",
+    side: "chiseled_bookshelf_occupied",
+    bottom: "chiseled_bookshelf_top",
+  },
+  lodestone: { top: "lodestone_top", side: "lodestone_side", bottom: "lodestone_top" },
+  ancient_debris: {
+    top: "ancient_debris_top",
+    side: "ancient_debris_side",
+    bottom: "ancient_debris_top",
+  },
+  blast_furnace: {
+    top: "blast_furnace_top",
+    side: "blast_furnace_front",
+    bottom: "blast_furnace_top",
+  },
+  smoker: { top: "smoker_top", side: "smoker_front", bottom: "smoker_bottom" },
+  stonecutter: {
+    top: "stonecutter_top",
+    side: "stonecutter_side",
+    bottom: "stonecutter_bottom",
+  },
+  cauldron: { top: "cauldron_top", side: "cauldron_side", bottom: "cauldron_bottom" },
+  composter: { top: "composter_top", side: "composter_side", bottom: "composter_bottom" },
+  jukebox: { top: "jukebox_top", side: "jukebox_side", bottom: "jukebox_side" },
+  bell: { top: "bell_top", side: "bell_side", bottom: "bell_bottom" },
+  pointed_dripstone: {
+    top: "pointed_dripstone_up_middle",
+    side: "pointed_dripstone_up_middle",
+    bottom: "pointed_dripstone_up_middle",
+  },
   anvil: { top: "anvil_top", side: "anvil", bottom: "anvil" },
+  chipped_anvil: { top: "chipped_anvil_top", side: "anvil", bottom: "anvil" },
+  damaged_anvil: { top: "damaged_anvil_top", side: "anvil", bottom: "anvil" },
   enchanting_table: {
     top: "enchanting_table_top",
     side: "enchanting_table_side",
@@ -188,8 +260,10 @@ const DERIVED_SUFFIXES: readonly string[] = [
   "_wall",
   "_pressure_plate",
   "_button",
-  "_sign",
+  "_wall_hanging_sign",
   "_hanging_sign",
+  "_wall_sign",
+  "_sign",
 ];
 
 const PLURAL_STEMS: Readonly<Record<string, string>> = {
@@ -198,6 +272,8 @@ const PLURAL_STEMS: Readonly<Record<string, string>> = {
   mossy_stone_brick: "mossy_stone_bricks",
   deepslate_brick: "deepslate_bricks",
   deepslate_tile: "deepslate_tiles",
+  tuff_brick: "tuff_bricks",
+  resin_brick: "resin_bricks",
   mud_brick: "mud_bricks",
   nether_brick: "nether_bricks",
   red_nether_brick: "red_nether_bricks",
@@ -215,25 +291,47 @@ const PLURAL_STEMS: Readonly<Record<string, string>> = {
 const specCache = new Map<string, BlockTextureSpec>();
 
 export function resolveBlockTextureSpec(rawType: string): BlockTextureSpec {
-  const id = rawType.replace(/^minecraft:/, "").toLowerCase();
+  const rawId = rawType.replace(/^minecraft:/, "").toLowerCase();
+  const id = rawId.startsWith("waxed_") ? rawId.slice(6) : rawId;
   const cached = specCache.get(id);
   if (cached) return cached;
 
   let spec = SPECIAL_BLOCKS[id];
   if (!spec) {
-    if (id.endsWith("_log") || id.endsWith("_stem") || id === "bamboo_block" || id === "stripped_bamboo_block") {
+    if (id.startsWith("potted_")) {
+      spec = { top: "flower_pot", side: "flower_pot", bottom: "flower_pot" };
+    } else if (id.endsWith("_wall_torch")) {
+      const torch = id.replace("_wall_torch", "_torch");
+      spec = { top: torch, side: torch, bottom: torch };
+    } else if (id === "wall_torch") {
+      spec = { top: "torch", side: "torch", bottom: "torch" };
+    } else if (
+      id.endsWith("_log") ||
+      id.endsWith("_stem") ||
+      id === "bamboo_block" ||
+      id === "stripped_bamboo_block"
+    ) {
       spec = { top: `${id}_top`, side: id, bottom: `${id}_top` };
+    } else if (id.endsWith("_hyphae")) {
+      const stemId = id.slice(0, -7) + "_stem";
+      spec = { top: stemId, side: stemId, bottom: stemId };
     } else if (id.endsWith("_wood")) {
       const logId = id.slice(0, -5) + "_log";
       spec = { top: logId, side: logId, bottom: logId };
     } else if (id.endsWith("_stained_glass_pane")) {
       const base = id.slice(0, -5);
       spec = { top: `${id}_top`, side: base, bottom: `${id}_top` };
-    } else if (id.endsWith("_carpet")) {
+    } else if (id.endsWith("_carpet") && id !== "moss_carpet" && id !== "pale_moss_carpet") {
       const wool = `${id.slice(0, -7)}_wool`;
       spec = { top: wool, side: wool, bottom: wool };
+    } else if (id === "moss_carpet") {
+      spec = { top: "moss_block", side: "moss_block", bottom: "moss_block" };
     } else if (id.endsWith("_bed")) {
       const wool = `${id.slice(0, -4)}_wool`;
+      spec = { top: wool, side: wool, bottom: wool };
+    } else if (id.endsWith("_wall_banner") || id.endsWith("_banner")) {
+      const color = id.replace(/_wall_banner$|_banner$/, "");
+      const wool = `${color}_wool`;
       spec = { top: wool, side: wool, bottom: wool };
     } else if (id.endsWith("_door")) {
       spec = { top: `${id}_top`, side: `${id}_top`, bottom: `${id}_bottom` };

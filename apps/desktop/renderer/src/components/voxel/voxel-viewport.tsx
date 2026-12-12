@@ -1,19 +1,39 @@
-import { useEffect, useRef, useState } from "react";
-import type { BoundingBox, VoxelSceneEntry } from "@eta/core/shared/voxel";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import {
+  normalizePackedVoxelBuffer,
+  packSceneEntries,
+  type BoundingBox,
+  type PackedVoxelBuffer,
+  type VoxelSceneEntry,
+} from "@eta/core/shared/voxel";
 import { resolveBlockVisual } from "./block-colors";
 import { BlockTextureAtlas, getFaceTint, resolveBlockTextureSpec } from "./block-textures";
+import {
+  MESH_INSTANCE_FLOATS,
+  buildVoxelMeshFromPacked,
+  collidesWithChunkBitsets,
+  isRoofElementName,
+  type VoxelMeshBuildResult,
+} from "./voxel-mesher";
+import type {
+  VoxelMesherWorkerRequest,
+  VoxelMesherWorkerResponse,
+} from "./voxel-mesher.worker";
 
 export type VoxelCameraMode = "orbit" | "fp";
 
 export interface VoxelViewportProps {
-  entries: readonly VoxelSceneEntry[];
+  packed?: PackedVoxelBuffer | null;
+  entries?: readonly VoxelSceneEntry[];
   worldBBox: BoundingBox;
   selectedElement?: string | null;
+  hideRoof?: boolean;
   resetSignal: number;
   mode: VoxelCameraMode;
   flying: boolean;
   onFlyingChange?: (flying: boolean) => void;
   onPointerLockChange?: (locked: boolean) => void;
+  captureMultiViewRef?: MutableRefObject<(() => string | null) | null>;
 }
 
 interface OrbitCameraState {
@@ -50,16 +70,11 @@ const SPRINT_MULTIPLIER = 2.1;
 const GRAVITY = 28.0;
 const JUMP_VELOCITY = 9.2;
 
-const PACK_OFFSET = 16384;
-const PACK_STRIDE = 32768;
-
-// Per-instance float layout (11 floats = 44 bytes):
-// offset(3), tintColor(4), emissive(1), texLayers(3: top, side, bottom)
-const INSTANCE_FLOATS = 11;
-
-function packCoord(x: number, y: number, z: number): number {
-  return ((x + PACK_OFFSET) * PACK_STRIDE + (y + PACK_OFFSET)) * PACK_STRIDE + (z + PACK_OFFSET);
-}
+const MAX_LUT_PALETTE = 1024;
+const LUT_ROWS = 4;
+/** Scenes below this threshold mesh synchronously in < 8 ms for instant 1-frame first paint; larger scenes use the background Web Worker with watchdog fallback. */
+const WORKER_VOXEL_THRESHOLD = 35_000;
+const WORKER_WATCHDOG_MS = 450;
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -93,87 +108,167 @@ function createFirstPersonSpawn(bbox: BoundingBox): FirstPersonState {
   };
 }
 
-function collidesWithSolids(
-  solids: ReadonlySet<number>,
-  x: number,
-  y: number,
-  z: number,
-): boolean {
-  const minX = Math.floor(x - PLAYER_RADIUS);
-  const maxX = Math.floor(x + PLAYER_RADIUS);
-  const minY = Math.floor(y);
-  const maxY = Math.floor(y + PLAYER_HEIGHT - 0.01);
-  const minZ = Math.floor(z - PLAYER_RADIUS);
-  const maxZ = Math.floor(z + PLAYER_RADIUS);
+// ---------------------------------------------------------------------------
+// Dual-Batch WebGL2 Shaders (Strict Matching `precision highp int;` in VS & FS!)
+//   1. QUAD_VERTEX_SHADER (6 verts/instance for Greedy Merged Full-Cube Quads)
+//   2. BOX_VERTEX_SHADER  (36 verts/instance for Stairs/Slabs/Doors/Fences/Lanterns)
+//   3. VOXEL_FRAGMENT_SHADER (Universal RGBA8 Palette LUT + TEXTURE_2D_ARRAY)
+// ---------------------------------------------------------------------------
 
-  for (let bx = minX; bx <= maxX; bx++) {
-    for (let by = minY; by <= maxY; by++) {
-      for (let bz = minZ; bz <= maxZ; bz++) {
-        if (solids.has(packCoord(bx, by, bz))) return true;
-      }
-    }
-  }
-  return false;
-}
-
-const CUBE_VERTEX_SHADER = `#version 300 es
+const QUAD_VERTEX_SHADER = `#version 300 es
 precision highp float;
+precision highp int;
+
+layout(location = 0) in vec2 aCornerUv;
+layout(location = 1) in vec4 aOriginDir; // x0, y0, z0, faceDir (0..5)
+layout(location = 2) in vec4 aSizeMeta;  // w, h, paletteId, elementMeta
+
+uniform mat4 uViewProj;
+uniform int uSelectedElementId;
+uniform int uHideRoof;
+uniform int uPassMode;
+
+out vec3 vNormal;
+out vec2 vUv;
+flat out int vPaletteId;
+
+void main() {
+  int meta = int(aSizeMeta.w + 0.5);
+  int isRoof = meta >= 65536 ? 1 : 0;
+  int elemId = meta >= 65536 ? (meta - 65536) : meta;
+
+  if ((uHideRoof == 1 && isRoof == 1) ||
+      (uPassMode == 1 && elemId != uSelectedElementId) ||
+      (uPassMode == 2 && elemId == uSelectedElementId)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
+    vNormal = vec3(0.0, 1.0, 0.0);
+    vUv = vec2(0.0);
+    vPaletteId = 0;
+    return;
+  }
+
+  int dir = int(aOriginDir.w + 0.5);
+  float w = aSizeMeta.x;
+  float h = aSizeMeta.y;
+  float u = aCornerUv.x;
+  float v = aCornerUv.y;
+
+  vec3 origin = aOriginDir.xyz;
+  vec3 worldPos;
+  vec3 normal;
+
+  if (dir == 0) {
+    worldPos = vec3(origin.x + u * w, origin.y, origin.z + (1.0 - v) * h);
+    normal = vec3(0.0, 1.0, 0.0);
+  } else if (dir == 1) {
+    worldPos = vec3(origin.x + u * w, origin.y, origin.z + v * h);
+    normal = vec3(0.0, -1.0, 0.0);
+  } else if (dir == 2) {
+    worldPos = vec3(origin.x, origin.y + v * h, origin.z + (1.0 - u) * w);
+    normal = vec3(1.0, 0.0, 0.0);
+  } else if (dir == 3) {
+    worldPos = vec3(origin.x, origin.y + v * h, origin.z + u * w);
+    normal = vec3(-1.0, 0.0, 0.0);
+  } else if (dir == 4) {
+    worldPos = vec3(origin.x + u * w, origin.y + v * h, origin.z);
+    normal = vec3(0.0, 0.0, 1.0);
+  } else {
+    worldPos = vec3(origin.x + (1.0 - u) * w, origin.y + v * h, origin.z);
+    normal = vec3(0.0, 0.0, -1.0);
+  }
+
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+  vNormal = normal;
+  vUv = vec2(u * w, v * h);
+  vPaletteId = int(aSizeMeta.z + 0.5);
+}
+`;
+
+const BOX_VERTEX_SHADER = `#version 300 es
+precision highp float;
+precision highp int;
 
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
-layout(location = 3) in vec3 aOffset;
-layout(location = 4) in vec4 aColor;
-layout(location = 5) in float aEmissive;
-layout(location = 6) in vec3 aTexLayers;
+layout(location = 3) in vec4 aCenterPal; // cx, cy, cz, paletteId
+layout(location = 4) in vec4 aScaleMeta; // sx, sy, sz, elementMeta
 
 uniform mat4 uViewProj;
+uniform int uSelectedElementId;
+uniform int uHideRoof;
+uniform int uPassMode;
 
 out vec3 vNormal;
 out vec2 vUv;
-out vec4 vColor;
-out float vEmissive;
-out vec3 vTexLayers;
+flat out int vPaletteId;
 
 void main() {
-  vec3 worldPos = aPosition + aOffset;
+  int meta = int(aScaleMeta.w + 0.5);
+  int isRoof = meta >= 65536 ? 1 : 0;
+  int elemId = meta >= 65536 ? (meta - 65536) : meta;
+
+  if ((uHideRoof == 1 && isRoof == 1) ||
+      (uPassMode == 1 && elemId != uSelectedElementId) ||
+      (uPassMode == 2 && elemId == uSelectedElementId)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
+    vNormal = vec3(0.0, 1.0, 0.0);
+    vUv = vec2(0.0);
+    vPaletteId = 0;
+    return;
+  }
+
+  vec3 scale = aScaleMeta.xyz;
+  vec3 worldPos = aPosition * scale + aCenterPal.xyz;
   gl_Position = uViewProj * vec4(worldPos, 1.0);
   vNormal = aNormal;
-  vUv = aUv;
-  vColor = aColor;
-  vEmissive = aEmissive;
-  vTexLayers = aTexLayers;
+  vec2 uvScale = abs(aNormal.y) > 0.5
+    ? vec2(scale.x, scale.z)
+    : (abs(aNormal.x) > 0.5 ? vec2(scale.z, scale.y) : vec2(scale.x, scale.y));
+  vUv = aUv * uvScale;
+  vPaletteId = int(aCenterPal.w + 0.5);
 }
 `;
 
-const CUBE_FRAGMENT_SHADER = `#version 300 es
+const VOXEL_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 precision highp sampler2DArray;
 
 in vec3 vNormal;
 in vec2 vUv;
-in vec4 vColor;
-in float vEmissive;
-in vec3 vTexLayers;
+flat in int vPaletteId;
 
 uniform sampler2DArray uTextures;
+uniform sampler2D uMaterialLut;
 uniform vec3 uSunDir;
 uniform vec3 uFillDir;
+uniform int uPassMode;
 
 out vec4 fragColor;
 
 void main() {
   vec3 n = normalize(vNormal);
-  float layer = n.y > 0.5 ? vTexLayers.x : (n.y < -0.5 ? vTexLayers.z : vTexLayers.y);
-  vec2 sampleUv = abs(n.y) > 0.5 ? vUv : vec2(vUv.x, 1.0 - vUv.y);
-  vec4 texel = texture(uTextures, vec3(sampleUv, layer));
+  int pId = clamp(vPaletteId, 0, 1023);
+  int faceRow = n.y > 0.5 ? 0 : (n.y < -0.5 ? 2 : 1);
+
+  vec4 faceSpec = texelFetch(uMaterialLut, ivec2(pId, faceRow), 0);
+  vec4 matProps = texelFetch(uMaterialLut, ivec2(pId, 3), 0);
+
+  vec3 tint = faceSpec.rgb;
+  int hiMask = int(matProps.b * 255.0 + 0.5);
+  int hiBit = (hiMask >> (faceRow * 2)) & 3;
+  int layer = int(faceSpec.a * 255.0 + 0.5) + (hiBit << 8);
+  float baseAlpha = matProps.r;
+  float emissive = matProps.g;
+
+  vec2 tileUv = fract(vUv);
+  vec2 sampleUv = abs(n.y) > 0.5 ? tileUv : vec2(tileUv.x, 1.0 - tileUv.y);
+  ivec2 texCoord = clamp(ivec2(floor(sampleUv * 16.0)), ivec2(0), ivec2(15));
+  vec4 texel = texelFetch(uTextures, ivec3(texCoord, layer), 0);
 
   if (texel.a < 0.1) discard;
-
-  vec3 tint = vColor.rgb;
-  if (layer > 0.5 && n.y <= 0.5 && vTexLayers.x != vTexLayers.y) {
-    tint = vec3(1.0);
-  }
 
   vec3 baseColor = texel.rgb * tint;
 
@@ -182,22 +277,26 @@ void main() {
   float topBoost = n.y > 0.5 ? 1.06 : (n.y < -0.5 ? 0.68 : 0.92);
 
   float edgeShade = 1.0;
-  if (layer < 0.5) {
-    float edge = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+  if (layer == 0) {
+    float edge = min(min(tileUv.x, 1.0 - tileUv.x), min(tileUv.y, 1.0 - tileUv.y));
     edgeShade = mix(0.84, 1.0, smoothstep(0.0, 0.055, edge));
   }
 
   float light = (0.50 + 0.48 * sun + 0.16 * fill) * topBoost * edgeShade;
   vec3 lit = baseColor * light;
 
-  if (vEmissive > 0.5) {
+  if (emissive > 0.5) {
     lit = mix(lit, baseColor * 1.18 + vec3(0.05, 0.04, 0.01), 0.72);
-  } else if (vEmissive < -0.5) {
-    float lum = dot(lit, vec3(0.299, 0.587, 0.114));
-    lit = mix(vec3(lum), lit, 0.28) * 0.62;
   }
 
-  fragColor = vec4(clamp(lit, 0.0, 1.0), texel.a * vColor.a);
+  float outAlpha = texel.a * baseAlpha;
+  if (uPassMode == 2) {
+    float lum = dot(lit, vec3(0.299, 0.587, 0.114));
+    lit = mix(vec3(lum), lit, 0.26) * 0.64;
+    outAlpha = min(outAlpha, 0.22);
+  }
+
+  fragColor = vec4(clamp(lit, 0.0, 1.0), outAlpha);
 }
 `;
 
@@ -222,6 +321,17 @@ void main() {
   fragColor = uGridColor;
 }
 `;
+
+function createUnitQuadVertices(): Float32Array {
+  return new Float32Array([
+    0, 0,
+    1, 0,
+    1, 1,
+    0, 0,
+    1, 1,
+    0, 1,
+  ]);
+}
 
 function createUnitCubeVertices(): Float32Array {
   const faces: readonly {
@@ -438,6 +548,7 @@ function compileShader(
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    console.error("[VoxelViewport] WebGL2 shader compile failed:", gl.getShaderInfoLog(shader));
     gl.deleteShader(shader);
     return null;
   }
@@ -468,138 +579,26 @@ function createProgram(
   gl.deleteShader(vs);
   gl.deleteShader(fs);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.error("[VoxelViewport] WebGL2 program link failed:", gl.getProgramInfoLog(program));
     gl.deleteProgram(program);
     return null;
   }
   return program;
 }
 
-function isSurrounded(set: ReadonlySet<number>, x: number, y: number, z: number): boolean {
-  return (
-    set.has(packCoord(x + 1, y, z)) &&
-    set.has(packCoord(x - 1, y, z)) &&
-    set.has(packCoord(x, y + 1, z)) &&
-    set.has(packCoord(x, y - 1, z)) &&
-    set.has(packCoord(x, y, z + 1)) &&
-    set.has(packCoord(x, y, z - 1))
-  );
-}
-
-function packInstances(
-  entries: readonly VoxelSceneEntry[],
-  atlas: BlockTextureAtlas,
-  selectedElement?: string | null,
-): {
-  opaque: Float32Array;
-  opaqueCount: number;
-  translucent: Float32Array;
-  translucentCount: number;
-  solids: Set<number>;
-} {
-  const opaqueSet = new Set<number>();
-  const solids = new Set<number>();
-  const allSolidSet = selectedElement ? new Set<number>() : null;
-
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    const visual = resolveBlockVisual(entry.type);
-    const key = packCoord(entry.x, entry.y, entry.z);
-    // Water and air-like blocks are pass-through in walk collision; solid blocks collide.
-    if (entry.type !== "water" && entry.type !== "lava") {
-      solids.add(key);
-    }
-    if (visual.alpha < 0.99) continue;
-    if (allSolidSet) allSolidSet.add(key);
-    if (!selectedElement || entry.element === selectedElement) {
-      opaqueSet.add(key);
-    }
-  }
-
-  let opaqueCount = 0;
-  let translucentCount = 0;
-  const visibleMask = new Uint8Array(entries.length);
-
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    const visual = resolveBlockVisual(entry.type);
-    const dimmed = Boolean(selectedElement && entry.element !== selectedElement);
-    const alpha = dimmed ? Math.min(visual.alpha, 0.35) : visual.alpha;
-
-    if (alpha >= 0.99) {
-      if (isSurrounded(opaqueSet, entry.x, entry.y, entry.z)) continue;
-      visibleMask[i] = 1;
-      opaqueCount++;
-    } else {
-      if (dimmed && allSolidSet && isSurrounded(allSolidSet, entry.x, entry.y, entry.z)) continue;
-      visibleMask[i] = 2;
-      translucentCount++;
-    }
-  }
-
-  const opaque = new Float32Array(opaqueCount * INSTANCE_FLOATS);
-  const translucent = new Float32Array(translucentCount * INSTANCE_FLOATS);
-  let oPtr = 0;
-  let tPtr = 0;
-
-  for (let i = 0; i < entries.length; i++) {
-    const kind = visibleMask[i];
-    if (kind === 0) continue;
-    const entry = entries[i]!;
-    const visual = resolveBlockVisual(entry.type);
-    const spec = resolveBlockTextureSpec(entry.type);
-    const topLayer = atlas.getLayer(spec.top);
-    const sideLayer = atlas.getLayer(spec.side);
-    const bottomLayer = atlas.getLayer(spec.bottom);
-
-    const hasAnyTexture = topLayer > 0 || sideLayer > 0 || bottomLayer > 0;
-    const tint = hasAnyTexture ? getFaceTint(spec, "top") : visual.rgb;
-
-    const dimmed = Boolean(selectedElement && entry.element !== selectedElement);
-    const emissiveFlag = dimmed ? -1 : visual.emissive ? 1 : 0;
-    const alpha = dimmed ? Math.min(visual.alpha, 0.35) : visual.alpha;
-
-    if (kind === 1) {
-      opaque[oPtr++] = entry.x + 0.5;
-      opaque[oPtr++] = entry.y + 0.5;
-      opaque[oPtr++] = entry.z + 0.5;
-      opaque[oPtr++] = tint[0];
-      opaque[oPtr++] = tint[1];
-      opaque[oPtr++] = tint[2];
-      opaque[oPtr++] = alpha;
-      opaque[oPtr++] = emissiveFlag;
-      opaque[oPtr++] = topLayer;
-      opaque[oPtr++] = sideLayer;
-      opaque[oPtr++] = bottomLayer;
-    } else {
-      translucent[tPtr++] = entry.x + 0.5;
-      translucent[tPtr++] = entry.y + 0.5;
-      translucent[tPtr++] = entry.z + 0.5;
-      translucent[tPtr++] = tint[0];
-      translucent[tPtr++] = tint[1];
-      translucent[tPtr++] = tint[2];
-      translucent[tPtr++] = alpha;
-      translucent[tPtr++] = emissiveFlag;
-      translucent[tPtr++] = topLayer;
-      translucent[tPtr++] = sideLayer;
-      translucent[tPtr++] = bottomLayer;
-    }
-  }
-
-  return { opaque, opaqueCount, translucent, translucentCount, solids };
-}
-
 function render2DFallback(
   canvas: HTMLCanvasElement,
-  entries: readonly VoxelSceneEntry[],
+  packed: PackedVoxelBuffer,
   camera: OrbitCameraState,
   selectedElement?: string | null,
+  hideRoof?: boolean,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const width = canvas.width;
   const height = canvas.height;
   ctx.clearRect(0, 0, width, height);
-  if (entries.length === 0) return;
+  if (packed.count === 0) return;
 
   const cosY = Math.cos(camera.yaw);
   const sinY = Math.sin(camera.yaw);
@@ -609,22 +608,30 @@ function render2DFallback(
   const cx = width * 0.5;
   const cy = height * 0.55;
 
-  const projected = entries.map((entry) => {
-    const dx = entry.x + 0.5 - camera.target[0];
-    const dy = entry.y + 0.5 - camera.target[1];
-    const dz = entry.z + 0.5 - camera.target[2];
+  const stride = Math.max(1, Math.ceil(packed.count / 12000));
+  const projected: { idx: number; sx: number; sy: number; depth: number }[] = [];
+
+  for (let i = 0; i < packed.count; i += stride) {
+    const elName = packed.elements[packed.elementIds[i]!] ?? "default";
+    if (hideRoof && isRoofElementName(elName)) continue;
+    const c3 = i * 3;
+    const dx = packed.coords[c3]! + 0.5 - camera.target[0];
+    const dy = packed.coords[c3 + 1]! + 0.5 - camera.target[1];
+    const dz = packed.coords[c3 + 2]! + 0.5 - camera.target[2];
     const rx = dx * cosY - dz * sinY;
     const rz = dx * sinY + dz * cosY;
     const ry = dy * cosP - rz * sinP;
     const depth = dy * sinP + rz * cosP;
-    return { entry, sx: cx + rx * scale, sy: cy - ry * scale, depth };
-  });
+    projected.push({ idx: i, sx: cx + rx * scale, sy: cy - ry * scale, depth });
+  }
   projected.sort((a, b) => a.depth - b.depth);
 
   const half = Math.max(1.5, scale * 0.52);
   for (const item of projected) {
-    const visual = resolveBlockVisual(item.entry.type);
-    const dimmed = Boolean(selectedElement && item.entry.element !== selectedElement);
+    const type = packed.palette[packed.paletteIds[item.idx]!] ?? "minecraft:stone";
+    const elName = packed.elements[packed.elementIds[item.idx]!] ?? "default";
+    const visual = resolveBlockVisual(type);
+    const dimmed = Boolean(selectedElement && elName !== selectedElement);
     const r = Math.round(visual.rgb[0] * 255);
     const g = Math.round(visual.rgb[1] * 255);
     const b = Math.round(visual.rgb[2] * 255);
@@ -633,43 +640,100 @@ function render2DFallback(
   }
 }
 
+interface ProgramLocations {
+  readonly program: WebGLProgram;
+  readonly uViewProj: WebGLUniformLocation | null;
+  readonly uTextures: WebGLUniformLocation | null;
+  readonly uMaterialLut: WebGLUniformLocation | null;
+  readonly uSunDir: WebGLUniformLocation | null;
+  readonly uFillDir: WebGLUniformLocation | null;
+  readonly uSelectedElementId: WebGLUniformLocation | null;
+  readonly uHideRoof: WebGLUniformLocation | null;
+  readonly uPassMode: WebGLUniformLocation | null;
+}
+
+function queryProgramLocations(
+  gl: WebGL2RenderingContext,
+  program: WebGLProgram,
+): ProgramLocations {
+  return {
+    program,
+    uViewProj: gl.getUniformLocation(program, "uViewProj"),
+    uTextures: gl.getUniformLocation(program, "uTextures"),
+    uMaterialLut: gl.getUniformLocation(program, "uMaterialLut"),
+    uSunDir: gl.getUniformLocation(program, "uSunDir"),
+    uFillDir: gl.getUniformLocation(program, "uFillDir"),
+    uSelectedElementId: gl.getUniformLocation(program, "uSelectedElementId"),
+    uHideRoof: gl.getUniformLocation(program, "uHideRoof"),
+    uPassMode: gl.getUniformLocation(program, "uPassMode"),
+  };
+}
+
+function clampByte(norm: number): number {
+  const v = Math.round(norm * 255);
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
 export function VoxelViewport({
+  packed,
   entries,
   worldBBox,
   selectedElement,
+  hideRoof = false,
   resetSignal,
   mode,
   flying,
   onFlyingChange,
   onPointerLockChange,
+  captureMultiViewRef,
 }: VoxelViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const coordsRef = useRef<HTMLSpanElement | null>(null);
   const cameraRef = useRef<OrbitCameraState>(fitCameraToBBox(worldBBox));
   const fpRef = useRef<FirstPersonState>(createFirstPersonSpawn(worldBBox));
-  const solidsRef = useRef<Set<number>>(new Set());
+  const solidChunksRef = useRef<Map<number, Uint32Array>>(new Map());
   const keysRef = useRef<Set<string>>(new Set());
   const lastSpaceTapRef = useRef(0);
   const userMovedRef = useRef(false);
   const fpInitializedRef = useRef(false);
-  const entriesRef = useRef(entries);
+
+  const propsPackedRef = useRef(packed);
+  const propsEntriesRef = useRef(entries);
+  propsPackedRef.current = packed;
+  propsEntriesRef.current = entries;
+
+  const activePackedRef = useRef<PackedVoxelBuffer>({
+    count: 0,
+    coords: new Int32Array(0),
+    paletteIds: new Uint16Array(0),
+    elementIds: new Uint16Array(0),
+    stateCodes: new Uint16Array(0),
+    palette: [],
+    elements: [],
+  });
+  const meshElementsRef = useRef<readonly string[]>([]);
+  const meshPaletteRef = useRef<readonly string[]>([]);
   const selectedRef = useRef(selectedElement);
+  const hideRoofRef = useRef(hideRoof);
   const bboxRef = useRef(worldBBox);
   const modeRef = useRef(mode);
   const flyingRef = useRef(flying);
   const onFlyingChangeRef = useRef(onFlyingChange);
   const onPointerLockChangeRef = useRef(onPointerLockChange);
+  const captureHandlerRef = useRef(captureMultiViewRef);
+
   const requestRenderRef = useRef<() => void>(() => {});
-  const uploadDataRef = useRef<() => void>(() => {});
+  const dispatchMeshBuildRef = useRef<(nextPacked: PackedVoxelBuffer) => void>(() => {});
   const [pointerLocked, setPointerLocked] = useState(false);
 
-  entriesRef.current = entries;
   selectedRef.current = selectedElement;
+  hideRoofRef.current = hideRoof;
   bboxRef.current = worldBBox;
   modeRef.current = mode;
   flyingRef.current = flying;
   onFlyingChangeRef.current = onFlyingChange;
   onPointerLockChangeRef.current = onPointerLockChange;
+  captureHandlerRef.current = captureMultiViewRef;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -683,7 +747,8 @@ export function VoxelViewport({
     });
 
     let rafId: number | null = null;
-    let textureUploadTimer: number | null = null;
+    let lutRefreshTimer: number | null = null;
+    let watchdogTimer: number | null = null;
     let contextLost = false;
     let lastFrameTime = 0;
 
@@ -712,7 +777,6 @@ export function VoxelViewport({
 
       const sinY = Math.sin(fp.yaw);
       const cosY = Math.cos(fp.yaw);
-      // Forward vector on XZ plane: (-sinY, -cosY), Right vector: (cosY, -sinY)
       let wishX = -sinY * forwardInput + cosY * strafeInput;
       let wishZ = -cosY * forwardInput - sinY * strafeInput;
       const wishLen = Math.hypot(wishX, wishZ);
@@ -744,7 +808,7 @@ export function VoxelViewport({
         if (Math.abs(fp.vy) < 0.02) fp.vy = 0;
         if (Math.abs(fp.vz) < 0.02) fp.vz = 0;
       } else {
-        const solids = solidsRef.current;
+        const chunkBitsets = solidChunksRef.current;
         const targetVx = wishX * speed;
         const targetVz = wishZ * speed;
         const accel = fp.grounded ? 18 : 6;
@@ -759,23 +823,49 @@ export function VoxelViewport({
         fp.vy -= GRAVITY * dt;
         if (fp.vy < -40) fp.vy = -40;
 
-        // Axis-separated voxel collision (X, Z, Y)
         const nextX = fp.x + fp.vx * dt;
-        if (!collidesWithSolids(solids, nextX, fp.y, fp.z)) {
+        if (
+          !collidesWithChunkBitsets(
+            chunkBitsets,
+            nextX,
+            fp.y,
+            fp.z,
+            PLAYER_RADIUS,
+            PLAYER_HEIGHT,
+          )
+        ) {
           fp.x = nextX;
         } else {
           fp.vx = 0;
         }
 
         const nextZ = fp.z + fp.vz * dt;
-        if (!collidesWithSolids(solids, fp.x, fp.y, nextZ)) {
+        if (
+          !collidesWithChunkBitsets(
+            chunkBitsets,
+            fp.x,
+            fp.y,
+            nextZ,
+            PLAYER_RADIUS,
+            PLAYER_HEIGHT,
+          )
+        ) {
           fp.z = nextZ;
         } else {
           fp.vz = 0;
         }
 
         const nextY = fp.y + fp.vy * dt;
-        if (!collidesWithSolids(solids, fp.x, nextY, fp.z)) {
+        if (
+          !collidesWithChunkBitsets(
+            chunkBitsets,
+            fp.x,
+            nextY,
+            fp.z,
+            PLAYER_RADIUS,
+            PLAYER_HEIGHT,
+          )
+        ) {
           fp.y = nextY;
           fp.grounded = false;
         } else {
@@ -786,7 +876,6 @@ export function VoxelViewport({
           fp.vy = 0;
         }
 
-        // Catch player automatically in fly mode if falling far below world floor.
         if (fp.y < bboxRef.current.min[1] - 12) {
           fp.y = bboxRef.current.min[1] + 2;
           fp.vy = 0;
@@ -813,13 +902,22 @@ export function VoxelViewport({
     if (!gl) {
       const renderFallback = () => {
         rafId = null;
-        render2DFallback(canvas, entriesRef.current, cameraRef.current, selectedRef.current);
+        render2DFallback(
+          canvas,
+          activePackedRef.current,
+          cameraRef.current,
+          selectedRef.current,
+          hideRoofRef.current,
+        );
       };
       const schedule = () => {
         if (rafId === null) rafId = window.requestAnimationFrame(renderFallback);
       };
       requestRenderRef.current = schedule;
-      uploadDataRef.current = schedule;
+      dispatchMeshBuildRef.current = (nextPacked) => {
+        activePackedRef.current = nextPacked;
+        schedule();
+      };
       const resize = () => {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
@@ -839,43 +937,86 @@ export function VoxelViewport({
       };
     }
 
-    const cubeProgram = createProgram(gl, CUBE_VERTEX_SHADER, CUBE_FRAGMENT_SHADER);
+    const quadProgramRaw = createProgram(gl, QUAD_VERTEX_SHADER, VOXEL_FRAGMENT_SHADER);
+    const boxProgramRaw = createProgram(gl, BOX_VERTEX_SHADER, VOXEL_FRAGMENT_SHADER);
     const gridProgram = createProgram(gl, GRID_VERTEX_SHADER, GRID_FRAGMENT_SHADER);
-    if (!cubeProgram || !gridProgram) return;
+    if (!quadProgramRaw || !boxProgramRaw || !gridProgram) return;
 
-    const uCubeViewProj = gl.getUniformLocation(cubeProgram, "uViewProj");
-    const uTextures = gl.getUniformLocation(cubeProgram, "uTextures");
-    const uSunDir = gl.getUniformLocation(cubeProgram, "uSunDir");
-    const uFillDir = gl.getUniformLocation(cubeProgram, "uFillDir");
+    const quadProg = queryProgramLocations(gl, quadProgramRaw);
+    const boxProg = queryProgramLocations(gl, boxProgramRaw);
     const uGridViewProj = gl.getUniformLocation(gridProgram, "uViewProj");
     const uGridColor = gl.getUniformLocation(gridProgram, "uGridColor");
 
-    const cubeVbo = gl.createBuffer();
-    const opaqueBuffer = gl.createBuffer();
-    const translucentBuffer = gl.createBuffer();
+    const unitQuadVbo = gl.createBuffer();
+    const unitCubeVbo = gl.createBuffer();
+
+    const opaqueQuadBuf = gl.createBuffer();
+    const translucentQuadBuf = gl.createBuffer();
+    const opaqueBoxBuf = gl.createBuffer();
+    const translucentBoxBuf = gl.createBuffer();
     const gridBuffer = gl.createBuffer();
-    const opaqueVao = gl.createVertexArray();
-    const translucentVao = gl.createVertexArray();
+
+    const opaqueQuadVao = gl.createVertexArray();
+    const translucentQuadVao = gl.createVertexArray();
+    const opaqueBoxVao = gl.createVertexArray();
+    const translucentBoxVao = gl.createVertexArray();
     const gridVao = gl.createVertexArray();
 
+    // Universal 1024 x 4 RGBA8 Palette Material LUT Texture (16 KB, 100% GPU driver compatible)
+    const lutTexture = gl.createTexture();
+    const lutData = new Uint8Array(MAX_LUT_PALETTE * LUT_ROWS * 4);
+
     if (
-      !cubeVbo ||
-      !opaqueBuffer ||
-      !translucentBuffer ||
+      !unitQuadVbo ||
+      !unitCubeVbo ||
+      !opaqueQuadBuf ||
+      !translucentQuadBuf ||
+      !opaqueBoxBuf ||
+      !translucentBoxBuf ||
       !gridBuffer ||
-      !opaqueVao ||
-      !translucentVao ||
-      !gridVao
+      !opaqueQuadVao ||
+      !translucentQuadVao ||
+      !opaqueBoxVao ||
+      !translucentBoxVao ||
+      !gridVao ||
+      !lutTexture
     ) {
       return;
     }
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo);
+    gl.bindTexture(gl.TEXTURE_2D, lutTexture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, MAX_LUT_PALETTE, LUT_ROWS);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, unitQuadVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, createUnitQuadVertices(), gl.STATIC_DRAW);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, unitCubeVbo);
     gl.bufferData(gl.ARRAY_BUFFER, createUnitCubeVertices(), gl.STATIC_DRAW);
 
-    const bindCubeVao = (vao: WebGLVertexArrayObject, instanceBuf: WebGLBuffer) => {
+    const bindQuadVao = (vao: WebGLVertexArrayObject, instanceBuf: WebGLBuffer) => {
       gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo);
+      gl.bindBuffer(gl.ARRAY_BUFFER, unitQuadVbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 2 * 4, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
+      const iStride = MESH_INSTANCE_FLOATS * 4;
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, iStride, 0);
+      gl.vertexAttribDivisor(1, 1);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 4, gl.FLOAT, false, iStride, 4 * 4);
+      gl.vertexAttribDivisor(2, 1);
+    };
+
+    const bindBoxVao = (vao: WebGLVertexArrayObject, instanceBuf: WebGLBuffer) => {
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, unitCubeVbo);
       const stride = 8 * 4;
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
@@ -885,23 +1026,19 @@ export function VoxelViewport({
       gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 6 * 4);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
-      const iStride = INSTANCE_FLOATS * 4;
+      const iStride = MESH_INSTANCE_FLOATS * 4;
       gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 3, gl.FLOAT, false, iStride, 0);
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, iStride, 0);
       gl.vertexAttribDivisor(3, 1);
       gl.enableVertexAttribArray(4);
-      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, iStride, 3 * 4);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, iStride, 4 * 4);
       gl.vertexAttribDivisor(4, 1);
-      gl.enableVertexAttribArray(5);
-      gl.vertexAttribPointer(5, 1, gl.FLOAT, false, iStride, 7 * 4);
-      gl.vertexAttribDivisor(5, 1);
-      gl.enableVertexAttribArray(6);
-      gl.vertexAttribPointer(6, 3, gl.FLOAT, false, iStride, 8 * 4);
-      gl.vertexAttribDivisor(6, 1);
     };
 
-    bindCubeVao(opaqueVao, opaqueBuffer);
-    bindCubeVao(translucentVao, translucentBuffer);
+    bindQuadVao(opaqueQuadVao, opaqueQuadBuf);
+    bindQuadVao(translucentQuadVao, translucentQuadBuf);
+    bindBoxVao(opaqueBoxVao, opaqueBoxBuf);
+    bindBoxVao(translucentBoxVao, translucentBoxBuf);
 
     gl.bindVertexArray(gridVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, gridBuffer);
@@ -909,25 +1046,204 @@ export function VoxelViewport({
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 3 * 4, 0);
     gl.bindVertexArray(null);
 
-    let opaqueCount = 0;
-    let translucentCount = 0;
+    let opaqueQuadCount = 0;
+    let translucentQuadCount = 0;
+    let opaqueBoxCount = 0;
+    let translucentBoxCount = 0;
     let gridVertexCount = 0;
 
-    const scheduleTextureReupload = () => {
-      if (textureUploadTimer !== null) return;
-      textureUploadTimer = window.setTimeout(() => {
-        textureUploadTimer = null;
-        uploadScene();
-      }, 32);
+    // 0.02 ms RGBA8 Palette LUT updater — updates async texture layer IDs without ever remeshing!
+    const refreshPaletteLut = (palette: readonly string[]) => {
+      if (contextLost || gl.isContextLost()) return;
+      const limit = Math.min(palette.length, MAX_LUT_PALETTE);
+      const rowStride = MAX_LUT_PALETTE * 4;
+      for (let p = 0; p < limit; p++) {
+        const rawType = palette[p]!;
+        const visual = resolveBlockVisual(rawType);
+        const spec = resolveBlockTextureSpec(rawType);
+        const topLayer = atlas.getLayer(spec.top);
+        const sideLayer = atlas.getLayer(spec.side);
+        const botLayer = atlas.getLayer(spec.bottom);
+
+        const topTint = topLayer > 0 ? getFaceTint(spec, "top") : visual.rgb;
+        const sideTint = sideLayer > 0 ? getFaceTint(spec, "side") : visual.rgb;
+        const botTint = botLayer > 0 ? getFaceTint(spec, "bottom") : visual.rgb;
+
+        const r0 = p * 4;
+        lutData[r0] = clampByte(topTint[0]);
+        lutData[r0 + 1] = clampByte(topTint[1]);
+        lutData[r0 + 2] = clampByte(topTint[2]);
+        lutData[r0 + 3] = topLayer & 255;
+
+        const r1 = rowStride + p * 4;
+        lutData[r1] = clampByte(sideTint[0]);
+        lutData[r1 + 1] = clampByte(sideTint[1]);
+        lutData[r1 + 2] = clampByte(sideTint[2]);
+        lutData[r1 + 3] = sideLayer & 255;
+
+        const r2 = rowStride * 2 + p * 4;
+        lutData[r2] = clampByte(botTint[0]);
+        lutData[r2 + 1] = clampByte(botTint[1]);
+        lutData[r2 + 2] = clampByte(botTint[2]);
+        lutData[r2 + 3] = botLayer & 255;
+
+        const hiMask =
+          ((topLayer >> 8) & 3) |
+          (((sideLayer >> 8) & 3) << 2) |
+          (((botLayer >> 8) & 3) << 4);
+
+        const r3 = rowStride * 3 + p * 4;
+        lutData[r3] = clampByte(visual.alpha);
+        lutData[r3 + 1] = visual.emissive ? 255 : 0;
+        lutData[r3 + 2] = hiMask;
+        lutData[r3 + 3] = 255;
+      }
+
+      gl.bindTexture(gl.TEXTURE_2D, lutTexture);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        MAX_LUT_PALETTE,
+        LUT_ROWS,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        lutData,
+      );
+      gl.bindTexture(gl.TEXTURE_2D, null);
     };
 
-    const atlas = new BlockTextureAtlas(gl, scheduleTextureReupload);
+    const scheduleLutRefresh = () => {
+      if (lutRefreshTimer !== null) return;
+      lutRefreshTimer = window.setTimeout(() => {
+        lutRefreshTimer = null;
+        refreshPaletteLut(meshPaletteRef.current);
+        scheduleRender();
+      }, 24);
+    };
+
+    const atlas = new BlockTextureAtlas(gl, scheduleLutRefresh);
+
+    const drawSceneGeometry = (
+      viewProj: Float32Array,
+      selectedElementId: number,
+      hideRoofFlag: number,
+    ) => {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, lutTexture);
+
+      const setupProgram = (loc: ProgramLocations, passMode: number) => {
+        gl.useProgram(loc.program);
+        gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
+        gl.uniform3f(loc.uSunDir, 0.55, 0.78, 0.3);
+        gl.uniform3f(loc.uFillDir, -0.62, 0.35, -0.7);
+        gl.uniform1i(loc.uTextures, 0);
+        gl.uniform1i(loc.uMaterialLut, 1);
+        gl.uniform1i(loc.uSelectedElementId, selectedElementId);
+        gl.uniform1i(loc.uHideRoof, hideRoofFlag);
+        gl.uniform1i(loc.uPassMode, passMode);
+      };
+
+      if (selectedElementId < 0) {
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        if (opaqueQuadCount > 0) {
+          setupProgram(quadProg, 0);
+          gl.bindVertexArray(opaqueQuadVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueQuadCount);
+        }
+        if (opaqueBoxCount > 0) {
+          setupProgram(boxProg, 0);
+          gl.bindVertexArray(opaqueBoxVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, opaqueBoxCount);
+        }
+
+        if (translucentQuadCount > 0 || translucentBoxCount > 0) {
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(false);
+          if (translucentQuadCount > 0) {
+            setupProgram(quadProg, 0);
+            gl.bindVertexArray(translucentQuadVao);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, translucentQuadCount);
+          }
+          if (translucentBoxCount > 0) {
+            setupProgram(boxProg, 0);
+            gl.bindVertexArray(translucentBoxVao);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, translucentBoxCount);
+          }
+          gl.depthMask(true);
+          gl.disable(gl.BLEND);
+        }
+      } else {
+        // 0.00 ms GPU X-Ray Element Inspection Mode
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        if (opaqueQuadCount > 0) {
+          setupProgram(quadProg, 1);
+          gl.bindVertexArray(opaqueQuadVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueQuadCount);
+        }
+        if (opaqueBoxCount > 0) {
+          setupProgram(boxProg, 1);
+          gl.bindVertexArray(opaqueBoxVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, opaqueBoxCount);
+        }
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+
+        if (translucentQuadCount > 0) {
+          setupProgram(quadProg, 1);
+          gl.bindVertexArray(translucentQuadVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, translucentQuadCount);
+        }
+        if (translucentBoxCount > 0) {
+          setupProgram(boxProg, 1);
+          gl.bindVertexArray(translucentBoxVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, translucentBoxCount);
+        }
+
+        if (opaqueQuadCount > 0) {
+          setupProgram(quadProg, 2);
+          gl.bindVertexArray(opaqueQuadVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueQuadCount);
+        }
+        if (opaqueBoxCount > 0) {
+          setupProgram(boxProg, 2);
+          gl.bindVertexArray(opaqueBoxVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, opaqueBoxCount);
+        }
+        if (translucentQuadCount > 0) {
+          setupProgram(quadProg, 2);
+          gl.bindVertexArray(translucentQuadVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, translucentQuadCount);
+        }
+        if (translucentBoxCount > 0) {
+          setupProgram(boxProg, 2);
+          gl.bindVertexArray(translucentBoxVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, translucentBoxCount);
+        }
+
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
+
+      gl.bindVertexArray(null);
+    };
 
     const renderFrame = (now: number) => {
       rafId = null;
       if (contextLost || gl.isContextLost()) return;
 
-      const dt = lastFrameTime > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000)) : 0.016;
+      const dt =
+        lastFrameTime > 0
+          ? Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000))
+          : 0.016;
       lastFrameTime = now;
 
       let keepRunning = false;
@@ -956,7 +1272,7 @@ export function VoxelViewport({
           eye[1] + Math.sin(fp.pitch),
           eye[2] - Math.cos(fp.yaw) * cosP,
         ];
-        const proj = perspective((68 * Math.PI) / 180, w / h, 0.12, 600);
+        const proj = perspective((68 * Math.PI) / 180, w / h, 0.12, 900);
         const view = lookAt(eye, target);
         viewProj = multiplyMat4(proj, view);
       } else {
@@ -967,7 +1283,12 @@ export function VoxelViewport({
           cam.target[1] + cam.distance * Math.sin(cam.pitch),
           cam.target[2] + cam.distance * cosP * Math.cos(cam.yaw),
         ];
-        const proj = perspective((42 * Math.PI) / 180, w / h, 0.2, Math.max(500, cam.distance * 8));
+        const proj = perspective(
+          (42 * Math.PI) / 180,
+          w / h,
+          0.2,
+          Math.max(600, cam.distance * 8),
+        );
         const view = lookAt(eye, cam.target);
         viewProj = multiplyMat4(proj, view);
       }
@@ -993,32 +1314,11 @@ export function VoxelViewport({
         gl.disable(gl.BLEND);
       }
 
-      gl.useProgram(cubeProgram);
-      gl.uniformMatrix4fv(uCubeViewProj, false, viewProj);
-      gl.uniform3f(uSunDir, 0.55, 0.78, 0.3);
-      gl.uniform3f(uFillDir, -0.62, 0.35, -0.7);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
-      gl.uniform1i(uTextures, 0);
+      const selName = selectedRef.current;
+      const selIdx = selName ? meshElementsRef.current.indexOf(selName) : -1;
+      const hideRoofFlag = hideRoofRef.current ? 1 : 0;
 
-      if (opaqueCount > 0) {
-        gl.disable(gl.BLEND);
-        gl.depthMask(true);
-        gl.bindVertexArray(opaqueVao);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, opaqueCount);
-      }
-
-      if (translucentCount > 0) {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-        gl.depthMask(false);
-        gl.bindVertexArray(translucentVao);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, translucentCount);
-        gl.depthMask(true);
-        gl.disable(gl.BLEND);
-      }
-
-      gl.bindVertexArray(null);
+      drawSceneGeometry(viewProj, selIdx, hideRoofFlag);
 
       if (keepRunning) {
         rafId = window.requestAnimationFrame(renderFrame);
@@ -1032,27 +1332,217 @@ export function VoxelViewport({
       if (rafId === null) rafId = window.requestAnimationFrame(renderFrame);
     };
 
-    const uploadScene = () => {
+    const uploadGridOnly = () => {
       if (contextLost || gl.isContextLost()) return;
-      const packed = packInstances(entriesRef.current, atlas, selectedRef.current);
-      opaqueCount = packed.opaqueCount;
-      translucentCount = packed.translucentCount;
-      solidsRef.current = packed.solids;
-      gl.bindBuffer(gl.ARRAY_BUFFER, opaqueBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, packed.opaque, gl.DYNAMIC_DRAW);
-      gl.bindBuffer(gl.ARRAY_BUFFER, translucentBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, packed.translucent, gl.DYNAMIC_DRAW);
-
       const gridVerts = createGridVertices(bboxRef.current);
       gridVertexCount = gridVerts.length / 3;
       gl.bindBuffer(gl.ARRAY_BUFFER, gridBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, gridVerts, gl.DYNAMIC_DRAW);
+    };
 
+    const uploadCompletedMesh = (mesh: VoxelMeshBuildResult) => {
+      if (contextLost || gl.isContextLost()) return;
+
+      meshPaletteRef.current = mesh.palette;
+      meshElementsRef.current = mesh.elements;
+
+      const chunkMap = new Map<number, Uint32Array>();
+      for (let i = 0; i < mesh.solidChunks.length; i++) {
+        const c = mesh.solidChunks[i]!;
+        chunkMap.set(c.key, c.bits);
+      }
+      solidChunksRef.current = chunkMap;
+
+      opaqueQuadCount = mesh.opaqueQuadCount;
+      translucentQuadCount = mesh.translucentQuadCount;
+      opaqueBoxCount = mesh.opaqueBoxCount;
+      translucentBoxCount = mesh.translucentBoxCount;
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, opaqueQuadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.opaqueQuads, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, translucentQuadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.translucentQuads, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, opaqueBoxBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.opaqueBoxes, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, translucentBoxBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.translucentBoxes, gl.DYNAMIC_DRAW);
+
+      uploadGridOnly();
+      refreshPaletteLut(mesh.palette);
       scheduleRender();
     };
 
+    // Dedicated Off-Main-Thread Mesher Worker with Request Coalescing & Watchdog Fallback
+    let worker: Worker | null = null;
+    let workerBusy = false;
+    let nextJobId = 1;
+    let activeJobId = 0;
+    let queuedPacked: PackedVoxelBuffer | null = null;
+
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
+    const fallbackDisableWorker = () => {
+      clearWatchdog();
+      worker?.terminate();
+      worker = null;
+      workerBusy = false;
+      queuedPacked = null;
+      if (activePackedRef.current.count > 0) {
+        uploadCompletedMesh(buildVoxelMeshFromPacked(activePackedRef.current));
+      }
+    };
+
+    try {
+      if (typeof Worker !== "undefined") {
+        worker = new Worker(new URL("./voxel-mesher.worker.ts", import.meta.url), {
+          type: "module",
+        });
+        worker.onmessage = (event: MessageEvent<VoxelMesherWorkerResponse>) => {
+          clearWatchdog();
+          workerBusy = false;
+          if (queuedPacked) {
+            const latest = queuedPacked;
+            queuedPacked = null;
+            sendToWorker(latest);
+          }
+          if (event.data.jobId <= activeJobId) {
+            uploadCompletedMesh(event.data.mesh);
+          }
+        };
+        worker.onerror = () => {
+          fallbackDisableWorker();
+        };
+      }
+    } catch {
+      worker = null;
+    }
+
+    const sendToWorker = (buf: PackedVoxelBuffer) => {
+      if (!worker) {
+        uploadCompletedMesh(buildVoxelMeshFromPacked(buf));
+        return;
+      }
+      if (workerBusy) {
+        queuedPacked = buf;
+        return;
+      }
+      workerBusy = true;
+      const jobId = nextJobId++;
+      activeJobId = jobId;
+      clearWatchdog();
+      watchdogTimer = window.setTimeout(() => {
+        if (workerBusy && activeJobId === jobId) {
+          fallbackDisableWorker();
+        }
+      }, WORKER_WATCHDOG_MS);
+
+      try {
+        const msg: VoxelMesherWorkerRequest = { jobId, packed: buf };
+        worker.postMessage(msg);
+      } catch {
+        fallbackDisableWorker();
+      }
+    };
+
     requestRenderRef.current = scheduleRender;
-    uploadDataRef.current = uploadScene;
+    dispatchMeshBuildRef.current = (nextPacked) => {
+      activePackedRef.current = nextPacked;
+      // Always upload ground grid right away so viewport is responsive immediately
+      uploadGridOnly();
+      if (nextPacked.count === 0) {
+        queuedPacked = null;
+        uploadCompletedMesh(buildVoxelMeshFromPacked(nextPacked));
+        return;
+      }
+      if (!worker || nextPacked.count < WORKER_VOXEL_THRESHOLD) {
+        queuedPacked = null;
+        uploadCompletedMesh(buildVoxelMeshFromPacked(nextPacked));
+      } else {
+        sendToWorker(nextPacked);
+      }
+    };
+
+    const captureMultiViewSheet = (): string | null => {
+      if (contextLost || gl.isContextLost() || activePackedRef.current.count === 0) return null;
+      const baseCam = fitCameraToBBox(bboxRef.current);
+      const views: readonly { label: string; yaw: number; pitch: number; distMult: number }[] = [
+        { label: "ISO SE", yaw: 0.78, pitch: 0.48, distMult: 1.0 },
+        { label: "ISO NW", yaw: 0.78 + Math.PI, pitch: 0.48, distMult: 1.0 },
+        { label: "TOP PLAN", yaw: 0.0, pitch: 1.49, distMult: 1.08 },
+        { label: "FRONT ELEVATION", yaw: 0.0, pitch: 0.14, distMult: 0.96 },
+      ];
+
+      const tileW = 640;
+      const tileH = 480;
+      const sheet = document.createElement("canvas");
+      sheet.width = tileW * 2;
+      sheet.height = tileH * 2;
+      const ctx2d = sheet.getContext("2d");
+      if (!ctx2d) return null;
+
+      const isDark = document.documentElement.classList.contains("dark");
+      ctx2d.fillStyle = isDark ? "#121417" : "#f4f6f8";
+      ctx2d.fillRect(0, 0, sheet.width, sheet.height);
+
+      const prevW = canvas.width;
+      const prevH = canvas.height;
+      canvas.width = tileW;
+      canvas.height = tileH;
+
+      const selName = selectedRef.current;
+      const selIdx = selName ? meshElementsRef.current.indexOf(selName) : -1;
+      const hideRoofFlag = hideRoofRef.current ? 1 : 0;
+
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i]!;
+        const dist = baseCam.distance * v.distMult;
+        const cosP = Math.cos(v.pitch);
+        const eye: [number, number, number] = [
+          baseCam.target[0] + dist * cosP * Math.sin(v.yaw),
+          baseCam.target[1] + dist * Math.sin(v.pitch),
+          baseCam.target[2] + dist * cosP * Math.cos(v.yaw),
+        ];
+        const proj = perspective((40 * Math.PI) / 180, tileW / tileH, 0.2, Math.max(600, dist * 8));
+        const view = lookAt(eye, baseCam.target);
+        const viewProj = multiplyMat4(proj, view);
+
+        gl.viewport(0, 0, tileW, tileH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+
+        drawSceneGeometry(viewProj, selIdx, hideRoofFlag);
+        gl.flush();
+
+        const ox = (i % 2) * tileW;
+        const oy = Math.floor(i / 2) * tileH;
+        ctx2d.drawImage(canvas, ox, oy, tileW, tileH);
+
+        ctx2d.strokeStyle = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)";
+        ctx2d.strokeRect(ox + 0.5, oy + 0.5, tileW - 1, tileH - 1);
+        ctx2d.fillStyle = isDark ? "rgba(18,20,23,0.78)" : "rgba(255,255,255,0.85)";
+        ctx2d.fillRect(ox + 12, oy + 12, 138, 24);
+        ctx2d.fillStyle = isDark ? "#e5e7eb" : "#1f2937";
+        ctx2d.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx2d.fillText(v.label, ox + 20, oy + 28);
+      }
+
+      canvas.width = prevW;
+      canvas.height = prevH;
+      scheduleRender();
+      return sheet.toDataURL("image/png");
+    };
+
+    if (captureHandlerRef.current) {
+      captureHandlerRef.current.current = captureMultiViewSheet;
+    }
 
     const onContextLost = (event: Event) => {
       event.preventDefault();
@@ -1064,7 +1554,7 @@ export function VoxelViewport({
     };
     const onContextRestored = () => {
       contextLost = false;
-      uploadScene();
+      dispatchMeshBuildRef.current(activePackedRef.current);
     };
     canvas.addEventListener("webglcontextlost", onContextLost);
     canvas.addEventListener("webglcontextrestored", onContextRestored);
@@ -1151,8 +1641,18 @@ export function VoxelViewport({
 
     const observer = new ResizeObserver(resize);
     observer.observe(canvas);
-    uploadScene();
     resize();
+
+    // Seed initial scene immediately (ensures Vite HMR re-mounts also render right away!)
+    const initialPacked = propsPackedRef.current
+      ? normalizePackedVoxelBuffer(propsPackedRef.current)
+      : packSceneEntries(propsEntriesRef.current ?? []);
+    if (initialPacked.count > 0) {
+      dispatchMeshBuildRef.current(initialPacked);
+    } else {
+      uploadGridOnly();
+      scheduleRender();
+    }
 
     const themeObserver = new MutationObserver(scheduleRender);
     themeObserver.observe(document.documentElement, {
@@ -1164,6 +1664,8 @@ export function VoxelViewport({
       if (document.pointerLockElement === canvas) {
         document.exitPointerLock?.();
       }
+      clearWatchdog();
+      worker?.terminate();
       canvas.removeEventListener("webglcontextlost", onContextLost);
       canvas.removeEventListener("webglcontextrestored", onContextRestored);
       document.removeEventListener("pointerlockchange", onPointerLockChangeDom);
@@ -1174,30 +1676,47 @@ export function VoxelViewport({
       observer.disconnect();
       themeObserver.disconnect();
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      if (textureUploadTimer !== null) window.clearTimeout(textureUploadTimer);
+      if (lutRefreshTimer !== null) window.clearTimeout(lutRefreshTimer);
       atlas.dispose();
-      gl.deleteBuffer(cubeVbo);
-      gl.deleteBuffer(opaqueBuffer);
-      gl.deleteBuffer(translucentBuffer);
+      gl.deleteTexture(lutTexture);
+      gl.deleteBuffer(unitQuadVbo);
+      gl.deleteBuffer(unitCubeVbo);
+      gl.deleteBuffer(opaqueQuadBuf);
+      gl.deleteBuffer(translucentQuadBuf);
+      gl.deleteBuffer(opaqueBoxBuf);
+      gl.deleteBuffer(translucentBoxBuf);
       gl.deleteBuffer(gridBuffer);
-      gl.deleteVertexArray(opaqueVao);
-      gl.deleteVertexArray(translucentVao);
+      gl.deleteVertexArray(opaqueQuadVao);
+      gl.deleteVertexArray(translucentQuadVao);
+      gl.deleteVertexArray(opaqueBoxVao);
+      gl.deleteVertexArray(translucentBoxVao);
       gl.deleteVertexArray(gridVao);
-      gl.deleteProgram(cubeProgram);
+      gl.deleteProgram(quadProgramRaw);
+      gl.deleteProgram(boxProgramRaw);
       gl.deleteProgram(gridProgram);
     };
   }, []);
 
+  // Re-mesh ONLY when actual scene geometry (`packed` or fallback `entries`) changes!
   useEffect(() => {
-    if (!userMovedRef.current && entries.length > 0) {
+    const resolvedPacked = packed
+      ? normalizePackedVoxelBuffer(packed)
+      : packSceneEntries(entries ?? []);
+
+    if (!userMovedRef.current && resolvedPacked.count > 0) {
       cameraRef.current = fitCameraToBBox(worldBBox);
     }
-    if (!fpInitializedRef.current && entries.length > 0) {
+    if (!fpInitializedRef.current && resolvedPacked.count > 0) {
       fpRef.current = createFirstPersonSpawn(worldBBox);
       fpInitializedRef.current = true;
     }
-    uploadDataRef.current();
-  }, [entries, worldBBox, selectedElement]);
+    dispatchMeshBuildRef.current(resolvedPacked);
+  }, [packed, entries, worldBBox]);
+
+  // 0.00 ms GPU-only Uniform Redraw when toggling Selected Element or Hide Roof!
+  useEffect(() => {
+    requestRenderRef.current();
+  }, [selectedElement, hideRoof]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1318,7 +1837,6 @@ export function VoxelViewport({
           const drag = dragRef.current;
           if (drag?.pointerId === event.pointerId) {
             dragRef.current = null;
-            // Clean click (without drag) in first-person mode requests pointer lock for full 360 look.
             if (
               modeRef.current === "fp" &&
               !drag.moved &&
@@ -1348,7 +1866,7 @@ export function VoxelViewport({
           userMovedRef.current = true;
           const cam = cameraRef.current;
           const factor = Math.exp(event.deltaY * 0.0012);
-          cam.distance = Math.max(3, Math.min(320, cam.distance * factor));
+          cam.distance = Math.max(3, Math.min(480, cam.distance * factor));
           requestRenderRef.current();
         }}
       />

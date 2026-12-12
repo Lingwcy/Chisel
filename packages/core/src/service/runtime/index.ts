@@ -27,7 +27,11 @@ import { ThreadTitleService } from "../titles/index.ts";
 import { CatalogService } from "../catalog/index.ts";
 import { ScheduleService } from "../schedules/index.ts";
 import { createScheduleExtension } from "../schedules/extension.ts";
-import { createVoxelExtension, VoxelSceneDoc } from "../../agent/extension/voxel/index.ts";
+import {
+  createVoxelExtension,
+  VoxelSceneDoc,
+  VoxelSceneStoreDoc,
+} from "../../agent/extension/voxel/index.ts";
 import { createRuntimeTools } from "./tools.ts";
 import { recoverRuntime, hasForegroundWork, hasPersistedWork } from "./recovery.ts";
 import { createTitleTask, TitleDoc } from "../../agent/extension/title/task.ts";
@@ -222,7 +226,10 @@ export class RuntimeRegistryService extends Context.Service<
           registry.install({ name: "desktop-thread-title", tasks: [titleTask] });
           const scheduled = createScheduleExtension({ ref, catalog, schedules, environment, run });
           registry.install(scheduled.extension);
-          const voxel = createVoxelExtension();
+          const voxel = createVoxelExtension({
+            cwd: ref.metadata.cwd,
+            deniedRoots: [paths.dataRoot],
+          });
           registry.install(voxel.extension);
           const excludedChildTools: ToolRegistration[] = [scheduled.tool];
           const orchestratorTools: ToolRegistration[] = [];
@@ -285,7 +292,7 @@ export class RuntimeRegistryService extends Context.Service<
                 await tx.doc(SubagentsDoc);
                 await tx.doc(TitleDoc, conversation.id);
                 await tx.doc(SkillsDoc, conversation.id);
-                await tx.doc(VoxelSceneDoc, conversation.id);
+                await tx.doc(VoxelSceneStoreDoc, conversation.id);
               },
               env: async ({ cwd, read, taskId, taskKind }, context) => {
                 const scope = environmentScope;
@@ -488,7 +495,7 @@ export class RuntimeRegistryService extends Context.Service<
             await tx.doc(SubagentsDoc);
             await tx.doc(TitleDoc, conversation.id);
             await tx.doc(SkillsDoc, conversation.id);
-            await tx.doc(VoxelSceneDoc, conversation.id);
+            await tx.doc(VoxelSceneStoreDoc, conversation.id);
             await tx.doc(SandboxDoc);
             await tx.doc(ApprovalsDoc);
           }, BACKGROUND_CONTEXT);
@@ -522,8 +529,20 @@ export class RuntimeRegistryService extends Context.Service<
           approvalWatch?.start(async () => {
             for (const notify of record.changes) notify();
           });
-          const voxelWatch = await harness.watchDoc(VoxelSceneDoc, conversation.id, BACKGROUND_CONTEXT);
+          const voxelWatch = await harness.watchDoc(
+            VoxelSceneStoreDoc,
+            conversation.id,
+            BACKGROUND_CONTEXT,
+          );
           voxelWatch?.start(async () => {
+            for (const notify of record.changes) notify();
+          });
+          const legacyVoxelWatch = await harness.watchDoc(
+            VoxelSceneDoc,
+            conversation.id,
+            BACKGROUND_CONTEXT,
+          );
+          legacyVoxelWatch?.start(async () => {
             for (const notify of record.changes) notify();
           });
           const stopTitle = await Effect.runPromise(titles.watch(record));
@@ -536,6 +555,7 @@ export class RuntimeRegistryService extends Context.Service<
               () => subagentWatch?.stop(),
               () => approvalWatch?.stop(),
               () => voxelWatch?.stop(),
+              () => legacyVoxelWatch?.stop(),
               stopTitle,
               () => closeAll([...record.watches].map((watch) => () => watch.stop())),
               () => {

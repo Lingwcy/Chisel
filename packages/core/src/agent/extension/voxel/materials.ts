@@ -5,37 +5,102 @@ export const MATERIAL_CATEGORIES: readonly MaterialCategory[] = [
     id: "basic_structure",
     name: "Basic Structure",
     description: "Essential blocks for foundations, walls, roofs, and frames.",
-    keywords: ["stone", "bricks", "log", "planks", "andesite", "diorite", "deepslate", "stairs", "slab", "quartz"],
+    keywords: [
+      "stone",
+      "bricks",
+      "log",
+      "planks",
+      "andesite",
+      "diorite",
+      "deepslate",
+      "tuff",
+      "stairs",
+      "slab",
+      "quartz",
+    ],
   },
   {
     id: "wood_timber",
     name: "Wood & Timber",
-    description: "Logs, planks, fences, doors, trapdoors, and timber accents.",
-    keywords: ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped"],
+    description: "Logs, planks, fences, doors, trapdoors, signs, and timber accents.",
+    keywords: [
+      "oak",
+      "spruce",
+      "birch",
+      "jungle",
+      "acacia",
+      "dark_oak",
+      "mangrove",
+      "cherry",
+      "pale_oak",
+      "bamboo",
+      "crimson",
+      "warped",
+    ],
   },
   {
     id: "organic_colors",
     name: "Organic & Soft Palette",
-    description: "Terracotta, wool, concrete, sandstone, and clay for facades and figures.",
-    keywords: ["terracotta", "wool", "concrete", "sandstone", "sand", "clay", "mud"],
+    description: "Terracotta, wool, concrete, sandstone, resin, and clay for facades and figures.",
+    keywords: ["terracotta", "wool", "concrete", "sandstone", "sand", "clay", "mud", "resin"],
   },
   {
     id: "nature_environment",
     name: "Nature & Landscaping",
-    description: "Blocks for trees, gardens, terrain, and water features.",
-    keywords: ["leaves", "grass", "water", "dirt", "moss", "gravel", "ice", "snow", "flower", "vine", "azalea"],
+    description: "Blocks for trees, gardens, terrain, caves, corals, and water features.",
+    keywords: [
+      "leaves",
+      "grass",
+      "water",
+      "dirt",
+      "moss",
+      "gravel",
+      "ice",
+      "snow",
+      "flower",
+      "vine",
+      "azalea",
+      "dripstone",
+    ],
   },
   {
     id: "decorative_detail",
     name: "Details, Glass & Lighting",
-    description: "Windows, lighting fixtures, metals, and interior accents.",
-    keywords: ["glass", "glowstone", "lantern", "sea_lantern", "shroomlight", "iron", "gold", "copper", "bookshelf", "torch", "chain"],
+    description: "Windows, lighting fixtures, spires, metals, copper variants, and interior accents.",
+    keywords: [
+      "glass",
+      "glowstone",
+      "lantern",
+      "sea_lantern",
+      "shroomlight",
+      "iron",
+      "gold",
+      "copper",
+      "lightning_rod",
+      "bookshelf",
+      "torch",
+      "chain",
+    ],
   },
   {
     id: "vibrant_palette",
     name: "Vibrant Colors",
-    description: "Colored wool, concrete, terracotta, and stained glass.",
-    keywords: ["red", "blue", "green", "yellow", "cyan", "magenta", "orange", "purple", "black", "white", "pink", "lime", "light_blue"],
+    description: "Colored wool, concrete, terracotta, shulker boxes, and stained glass.",
+    keywords: [
+      "red",
+      "blue",
+      "green",
+      "yellow",
+      "cyan",
+      "magenta",
+      "orange",
+      "purple",
+      "black",
+      "white",
+      "pink",
+      "lime",
+      "light_blue",
+    ],
   },
 ];
 
@@ -67,10 +132,15 @@ const WOOD_TYPES = [
   "dark_oak",
   "mangrove",
   "cherry",
+  "pale_oak",
   "bamboo",
   "crimson",
   "warped",
 ] as const;
+
+const CORAL_TYPES = ["tube", "brain", "bubble", "fire", "horn"] as const;
+
+const COPPER_OXIDATION_PREFIXES = ["", "exposed_", "weathered_", "oxidized_"] as const;
 
 const BASE_BLOCKS: readonly string[] = [
   // Air & fluids
@@ -143,12 +213,24 @@ const BASE_BLOCKS: readonly string[] = [
   "deepslate_tile_wall",
   "cracked_deepslate_tiles",
   "chiseled_deepslate",
+  "reinforced_deepslate",
   "tuff",
+  "tuff_stairs",
+  "tuff_slab",
+  "tuff_wall",
   "polished_tuff",
+  "polished_tuff_stairs",
+  "polished_tuff_slab",
+  "polished_tuff_wall",
   "tuff_bricks",
+  "tuff_brick_stairs",
+  "tuff_brick_slab",
+  "tuff_brick_wall",
   "chiseled_tuff",
+  "chiseled_tuff_bricks",
   "calcite",
   "dripstone_block",
+  "pointed_dripstone",
   "blackstone",
   "blackstone_stairs",
   "blackstone_slab",
@@ -157,6 +239,8 @@ const BASE_BLOCKS: readonly string[] = [
   "polished_blackstone_stairs",
   "polished_blackstone_slab",
   "polished_blackstone_wall",
+  "polished_blackstone_button",
+  "polished_blackstone_pressure_plate",
   "polished_blackstone_bricks",
   "polished_blackstone_brick_stairs",
   "polished_blackstone_brick_slab",
@@ -170,8 +254,11 @@ const BASE_BLOCKS: readonly string[] = [
   "obsidian",
   "crying_obsidian",
   "bedrock",
+  "lodestone",
+  "ancient_debris",
+  "respawn_anchor",
 
-  // Bricks, mud, quartz, sandstone, prismarine, nether, end
+  // Bricks, mud, resin, quartz, sandstone, prismarine, nether, end
   "bricks",
   "brick_stairs",
   "brick_slab",
@@ -181,6 +268,13 @@ const BASE_BLOCKS: readonly string[] = [
   "mud_brick_stairs",
   "mud_brick_slab",
   "mud_brick_wall",
+  "resin_block",
+  "resin_bricks",
+  "resin_brick_stairs",
+  "resin_brick_slab",
+  "resin_brick_wall",
+  "chiseled_resin_bricks",
+  "resin_clump",
   "quartz_block",
   "quartz_stairs",
   "quartz_slab",
@@ -221,6 +315,7 @@ const BASE_BLOCKS: readonly string[] = [
   "dark_prismarine_stairs",
   "dark_prismarine_slab",
   "netherrack",
+  "magma_block",
   "nether_bricks",
   "nether_brick_stairs",
   "nether_brick_slab",
@@ -232,6 +327,9 @@ const BASE_BLOCKS: readonly string[] = [
   "red_nether_brick_wall",
   "chiseled_nether_bricks",
   "cracked_nether_bricks",
+  "nether_wart_block",
+  "warped_wart_block",
+  "nether_wart",
   "end_stone",
   "end_stone_bricks",
   "end_stone_brick_stairs",
@@ -241,8 +339,12 @@ const BASE_BLOCKS: readonly string[] = [
   "purpur_pillar",
   "purpur_stairs",
   "purpur_slab",
+  "end_portal_frame",
+  "chorus_plant",
+  "chorus_flower",
+  "dragon_egg",
 
-  // Nature & terrain
+  // Nature, caves & terrain
   "grass_block",
   "dirt",
   "coarse_dirt",
@@ -252,6 +354,9 @@ const BASE_BLOCKS: readonly string[] = [
   "dirt_path",
   "farmland",
   "mud",
+  "mangrove_roots",
+  "muddy_mangrove_roots",
+  "mangrove_propagule",
   "clay",
   "gravel",
   "sand",
@@ -260,25 +365,56 @@ const BASE_BLOCKS: readonly string[] = [
   "soul_soil",
   "moss_block",
   "moss_carpet",
+  "pale_moss_block",
+  "pale_moss_carpet",
+  "pale_hanging_moss",
   "snow_block",
   "snow",
+  "powder_snow",
   "ice",
   "packed_ice",
   "blue_ice",
   "hay_block",
+  "dried_kelp_block",
+  "honeycomb_block",
   "melon",
   "pumpkin",
   "carved_pumpkin",
   "jack_o_lantern",
   "cactus",
+  "cactus_flower",
+  "bamboo",
+  "sugar_cane",
+  "azalea",
+  "flowering_azalea",
   "azalea_leaves",
   "flowering_azalea_leaves",
+  "spore_blossom",
+  "hanging_roots",
+  "big_dripleaf",
+  "big_dripleaf_stem",
+  "small_dripleaf",
+  "cave_vines",
+  "cave_vines_plant",
+  "weeping_vines",
+  "weeping_vines_plant",
+  "twisting_vines",
+  "twisting_vines_plant",
   "vine",
   "glow_lichen",
   "lily_pad",
   "short_grass",
   "tall_grass",
+  "short_dry_grass",
+  "tall_dry_grass",
+  "bush",
+  "firefly_bush",
   "fern",
+  "large_fern",
+  "dead_bush",
+  "pink_petals",
+  "wildflowers",
+  "leaf_litter",
   "dandelion",
   "poppy",
   "blue_orchid",
@@ -291,12 +427,42 @@ const BASE_BLOCKS: readonly string[] = [
   "oxeye_daisy",
   "cornflower",
   "lily_of_the_valley",
+  "wither_rose",
+  "torchflower",
+  "open_eyeblossom",
+  "closed_eyeblossom",
   "sunflower",
   "rose_bush",
   "peony",
   "lilac",
+  "brown_mushroom",
+  "red_mushroom",
+  "brown_mushroom_block",
+  "red_mushroom_block",
+  "mushroom_stem",
+  "crimson_fungus",
+  "warped_fungus",
+  "crimson_roots",
+  "warped_roots",
+  "nether_sprouts",
+  "kelp",
+  "kelp_plant",
+  "seagrass",
+  "tall_seagrass",
+  "sea_pickle",
+  "frogspawn",
+  "turtle_egg",
+  "sniffer_egg",
 
-  // Metals, gems & ores
+  // Sculk
+  "sculk",
+  "sculk_vein",
+  "sculk_catalyst",
+  "sculk_sensor",
+  "calibrated_sculk_sensor",
+  "sculk_shrieker",
+
+  // Metals, gems, ores & spires
   "iron_block",
   "gold_block",
   "diamond_block",
@@ -305,22 +471,44 @@ const BASE_BLOCKS: readonly string[] = [
   "redstone_block",
   "coal_block",
   "netherite_block",
+  "raw_iron_block",
+  "raw_copper_block",
+  "raw_gold_block",
+  "coal_ore",
+  "iron_ore",
+  "copper_ore",
+  "gold_ore",
+  "redstone_ore",
+  "emerald_ore",
+  "lapis_ore",
+  "diamond_ore",
+  "deepslate_coal_ore",
+  "deepslate_iron_ore",
+  "deepslate_copper_ore",
+  "deepslate_gold_ore",
+  "deepslate_redstone_ore",
+  "deepslate_emerald_ore",
+  "deepslate_lapis_ore",
+  "deepslate_diamond_ore",
+  "nether_gold_ore",
+  "nether_quartz_ore",
   "amethyst_block",
-  "copper_block",
-  "exposed_copper",
-  "weathered_copper",
-  "oxidized_copper",
-  "cut_copper",
-  "cut_copper_stairs",
-  "cut_copper_slab",
-  "exposed_cut_copper",
-  "weathered_cut_copper",
-  "oxidized_cut_copper",
+  "budding_amethyst",
+  "amethyst_cluster",
+  "large_amethyst_bud",
+  "medium_amethyst_bud",
+  "small_amethyst_bud",
   "iron_bars",
   "iron_door",
   "iron_trapdoor",
   "chain",
+  "iron_chain",
+  "heavy_weighted_pressure_plate",
+  "light_weighted_pressure_plate",
   "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "heavy_core",
 
   // Glass & lighting
   "glass",
@@ -332,39 +520,75 @@ const BASE_BLOCKS: readonly string[] = [
   "lantern",
   "soul_lantern",
   "torch",
+  "wall_torch",
   "soul_torch",
+  "soul_wall_torch",
+  "redstone_torch",
+  "redstone_wall_torch",
+  "copper_torch",
+  "copper_wall_torch",
   "redstone_lamp",
   "end_rod",
   "ochre_froglight",
   "verdant_froglight",
   "pearlescent_froglight",
   "beacon",
+  "conduit",
   "campfire",
   "soul_campfire",
   "candle",
+  "fire",
+  "soul_fire",
+  "nether_portal",
 
-  // Interiors, utility & redstone
+  // Interiors, utility, skulls & redstone
   "bookshelf",
   "chiseled_bookshelf",
+  "lectern",
   "crafting_table",
+  "crafter",
   "furnace",
   "blast_furnace",
   "smoker",
   "chest",
+  "trapped_chest",
   "barrel",
   "ender_chest",
+  "shulker_box",
   "enchanting_table",
   "brewing_stand",
   "cauldron",
+  "water_cauldron",
+  "lava_cauldron",
+  "powder_snow_cauldron",
   "loom",
   "cartography_table",
   "smithing_table",
   "fletching_table",
   "grindstone",
   "stonecutter",
-  "lectern",
+  "composter",
+  "beehive",
+  "bee_nest",
+  "note_block",
+  "jukebox",
   "bell",
+  "decorated_pot",
   "flower_pot",
+  "cake",
+  "item_frame",
+  "glow_item_frame",
+  "painting",
+  "skeleton_skull",
+  "wither_skeleton_skull",
+  "player_head",
+  "zombie_head",
+  "creeper_head",
+  "dragon_head",
+  "piglin_head",
+  "spawner",
+  "trial_spawner",
+  "vault",
   "ladder",
   "scaffolding",
   "rail",
@@ -374,8 +598,13 @@ const BASE_BLOCKS: readonly string[] = [
   "lever",
   "stone_button",
   "stone_pressure_plate",
+  "daylight_detector",
+  "target",
+  "tripwire_hook",
+  "tripwire",
   "redstone_wire",
-  "redstone_torch",
+  "repeater",
+  "comparator",
   "piston",
   "sticky_piston",
   "observer",
@@ -390,14 +619,117 @@ const BASE_BLOCKS: readonly string[] = [
   "sponge",
   "wet_sponge",
   "cobweb",
-  "white_bed",
-  "red_bed",
-  "blue_bed",
 ];
+
+const POTTED_PLANTS: readonly string[] = [
+  "oak_sapling",
+  "spruce_sapling",
+  "birch_sapling",
+  "jungle_sapling",
+  "acacia_sapling",
+  "dark_oak_sapling",
+  "mangrove_propagule",
+  "cherry_sapling",
+  "pale_oak_sapling",
+  "fern",
+  "dandelion",
+  "poppy",
+  "blue_orchid",
+  "allium",
+  "azure_bluet",
+  "red_tulip",
+  "orange_tulip",
+  "white_tulip",
+  "pink_tulip",
+  "oxeye_daisy",
+  "cornflower",
+  "lily_of_the_valley",
+  "wither_rose",
+  "torchflower",
+  "open_eyeblossom",
+  "closed_eyeblossom",
+  "red_mushroom",
+  "brown_mushroom",
+  "dead_bush",
+  "cactus",
+  "bamboo",
+  "azalea_bush",
+  "flowering_azalea_bush",
+  "crimson_fungus",
+  "warped_fungus",
+  "crimson_roots",
+  "warped_roots",
+];
+
+/**
+ * Common legacy/LLM block aliases automatically canonicalized to valid modern Minecraft IDs.
+ */
+const LEGACY_BLOCK_ALIASES: Readonly<Record<string, string>> = {
+  grass: "short_grass",
+  grass_path: "dirt_path",
+  magma: "magma_block",
+  lit_pumpkin: "jack_o_lantern",
+  redstone_dust: "redstone_wire",
+  wooden_planks: "oak_planks",
+  wooden_slab: "oak_slab",
+  wooden_stairs: "oak_stairs",
+  wooden_door: "oak_door",
+  wooden_trapdoor: "oak_trapdoor",
+  wooden_pressure_plate: "oak_pressure_plate",
+  wooden_button: "oak_button",
+  cobblestone_fence: "cobblestone_wall",
+  glow_berries: "cave_vines",
+  dripstone: "pointed_dripstone",
+  quartz: "quartz_block",
+  smooth_quartz_block: "smooth_quartz",
+  bricks_block: "bricks",
+  bricks_stairs: "brick_stairs",
+  bricks_slab: "brick_slab",
+  bricks_wall: "brick_wall",
+};
 
 function buildDefaultMaterialIds(): string[] {
   const ids = new Set<string>();
   for (const id of BASE_BLOCKS) ids.add(`minecraft:${id}`);
+
+  // Full copper family (unwaxed + waxed across all 4 oxidation states)
+  for (const prefix of COPPER_OXIDATION_PREFIXES) {
+    const baseBlock = prefix === "" ? "copper_block" : `${prefix}copper`;
+    const stems = [
+      baseBlock,
+      `${prefix}chiseled_copper`,
+      `${prefix}copper_grate`,
+      `${prefix}copper_bulb`,
+      `${prefix}copper_door`,
+      `${prefix}copper_trapdoor`,
+      `${prefix}copper_bars`,
+      `${prefix}copper_chain`,
+      `${prefix}copper_lantern`,
+      `${prefix}lightning_rod`,
+      `${prefix}cut_copper`,
+      `${prefix}cut_copper_stairs`,
+      `${prefix}cut_copper_slab`,
+    ];
+    for (const s of stems) {
+      ids.add(`minecraft:${s}`);
+      ids.add(`minecraft:waxed_${s}`);
+    }
+  }
+
+  for (const plant of POTTED_PLANTS) {
+    ids.add(`minecraft:potted_${plant}`);
+  }
+
+  for (const coral of CORAL_TYPES) {
+    ids.add(`minecraft:${coral}_coral`);
+    ids.add(`minecraft:${coral}_coral_block`);
+    ids.add(`minecraft:${coral}_coral_fan`);
+    ids.add(`minecraft:${coral}_coral_wall_fan`);
+    ids.add(`minecraft:dead_${coral}_coral`);
+    ids.add(`minecraft:dead_${coral}_coral_block`);
+    ids.add(`minecraft:dead_${coral}_coral_fan`);
+    ids.add(`minecraft:dead_${coral}_coral_wall_fan`);
+  }
 
   for (const color of COLORS) {
     ids.add(`minecraft:${color}_wool`);
@@ -411,6 +743,8 @@ function buildDefaultMaterialIds(): string[] {
     ids.add(`minecraft:${color}_bed`);
     ids.add(`minecraft:${color}_candle`);
     ids.add(`minecraft:${color}_banner`);
+    ids.add(`minecraft:${color}_wall_banner`);
+    ids.add(`minecraft:${color}_shulker_box`);
   }
 
   for (const wood of WOOD_TYPES) {
@@ -424,6 +758,10 @@ function buildDefaultMaterialIds(): string[] {
     ids.add(`minecraft:${wood}_button`);
     ids.add(`minecraft:${wood}_pressure_plate`);
     ids.add(`minecraft:${wood}_sign`);
+    ids.add(`minecraft:${wood}_wall_sign`);
+    ids.add(`minecraft:${wood}_hanging_sign`);
+    ids.add(`minecraft:${wood}_wall_hanging_sign`);
+    ids.add(`minecraft:${wood}_shelf`);
 
     if (wood === "bamboo") {
       ids.add("minecraft:bamboo_block");
@@ -453,7 +791,8 @@ function buildDefaultMaterialIds(): string[] {
 export const DEFAULT_MATERIAL_IDS: readonly string[] = buildDefaultMaterialIds();
 
 /**
- * Validated Minecraft block material registry with exact matching and helpful suggestions.
+ * Validated Minecraft block material registry with smart plural/legacy canonicalization
+ * and helpful similarity suggestions.
  */
 export class MaterialRegistry {
   private readonly validIds: Set<string>;
@@ -470,9 +809,34 @@ export class MaterialRegistry {
   }
 
   static normalize(id: string): string {
-    const trimmed = id.trim().toLowerCase();
-    if (!trimmed) return "";
-    return trimmed.includes(":") ? trimmed : `minecraft:${trimmed}`;
+    if (typeof id !== "string") return "";
+    // Strip optional inline blockstate bracket `[facing=north,...]` if caller passed WorldEdit syntax
+    const bracketIdx = id.indexOf("[");
+    const rawPart = (bracketIdx >= 0 ? id.slice(0, bracketIdx) : id).trim().toLowerCase();
+    if (!rawPart) return "";
+
+    let ns = "minecraft";
+    let bare = rawPart;
+    const colonIdx = rawPart.indexOf(":");
+    if (colonIdx >= 0) {
+      ns = rawPart.slice(0, colonIdx) || "minecraft";
+      bare = rawPart.slice(colonIdx + 1);
+    }
+    if (!bare) return "";
+
+    if (ns === "minecraft") {
+      if (LEGACY_BLOCK_ALIASES[bare]) {
+        bare = LEGACY_BLOCK_ALIASES[bare]!;
+      } else {
+        // Canonicalize common plural stem mistakes e.g. `deepslate_bricks_stairs` -> `deepslate_brick_stairs`
+        bare = bare.replace(
+          /_(brick|tile)s_(stairs|slab|wall|fence)$/,
+          "_$1_$2",
+        );
+      }
+    }
+
+    return `${ns}:${bare}`;
   }
 
   isValid(id: string): boolean {

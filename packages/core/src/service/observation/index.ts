@@ -11,7 +11,12 @@ import type { VoxelSceneSummary } from "../../shared/voxel.ts";
 import { adapter, CoreError } from "../errors.ts";
 import type { ThreadRuntime } from "../runtime/index.ts";
 import { SubagentsDoc, SubagentEventEntry } from "../../agent/extension/subagent/index.ts";
-import { VoxelSceneDoc, summarizeSceneEntries } from "../../agent/extension/voxel/index.ts";
+import {
+  VoxelSceneDoc,
+  VoxelSceneStoreDoc,
+  isStoreStatePopulated,
+  summarizeSceneEntries,
+} from "../../agent/extension/voxel/index.ts";
 import { SkillsDoc, skillSummary } from "../skills/extension.ts";
 import { AgentModeDoc } from "../runtime/codemode.ts";
 
@@ -259,40 +264,60 @@ async function project(
       waiter.conversationId === runtime.conversation.id && waiter.taskId === live.run?.taskId,
   );
   const approvals = await runtime.approvals.list();
-  const voxelDoc = await runtime.harness.snapshot(
-    VoxelSceneDoc,
+  const voxelStoreDoc = await runtime.harness.snapshot(
+    VoxelSceneStoreDoc,
     runtime.conversation.id,
     BACKGROUND_CONTEXT,
   );
   let voxelScene: VoxelSceneSummary | undefined;
-  if (voxelDoc && (voxelDoc.revision > 0 || voxelDoc.entries.length > 0)) {
-    const cached = cache?.voxel;
-    if (
-      cached &&
-      cached.revision === voxelDoc.revision &&
-      cached.updatedAt === voxelDoc.updatedAt &&
-      cached.count === voxelDoc.entries.length
-    ) {
-      voxelScene = cached.summary;
-    } else {
-      voxelScene = {
-        revision: voxelDoc.revision,
-        voxelCount: voxelDoc.entries.length,
-        canvas: summarizeSceneEntries(voxelDoc.entries),
-        ...(voxelDoc.lastDescription ? { lastDescription: voxelDoc.lastDescription } : {}),
-        updatedAt: voxelDoc.updatedAt,
-      };
-      if (cache) {
-        cache.voxel = {
+  if (
+    voxelStoreDoc &&
+    isStoreStatePopulated(voxelStoreDoc) &&
+    (voxelStoreDoc.revision > 0 || voxelStoreDoc.canvas.totalVoxels > 0)
+  ) {
+    // O(1) summary read directly from precomputed store metadata (0 voxel decoding / hydration)
+    voxelScene = {
+      revision: voxelStoreDoc.revision,
+      voxelCount: voxelStoreDoc.canvas.totalVoxels,
+      canvas: voxelStoreDoc.canvas,
+      ...(voxelStoreDoc.lastDescription ? { lastDescription: voxelStoreDoc.lastDescription } : {}),
+      updatedAt: voxelStoreDoc.updatedAt,
+    };
+  } else {
+    const voxelDoc = await runtime.harness.snapshot(
+      VoxelSceneDoc,
+      runtime.conversation.id,
+      BACKGROUND_CONTEXT,
+    );
+    if (voxelDoc && (voxelDoc.revision > 0 || voxelDoc.entries.length > 0)) {
+      const cached = cache?.voxel;
+      if (
+        cached &&
+        cached.revision === voxelDoc.revision &&
+        cached.updatedAt === voxelDoc.updatedAt &&
+        cached.count === voxelDoc.entries.length
+      ) {
+        voxelScene = cached.summary;
+      } else {
+        voxelScene = {
           revision: voxelDoc.revision,
+          voxelCount: voxelDoc.entries.length,
+          canvas: summarizeSceneEntries(voxelDoc.entries),
+          ...(voxelDoc.lastDescription ? { lastDescription: voxelDoc.lastDescription } : {}),
           updatedAt: voxelDoc.updatedAt,
-          count: voxelDoc.entries.length,
-          summary: voxelScene,
         };
+        if (cache) {
+          cache.voxel = {
+            revision: voxelDoc.revision,
+            updatedAt: voxelDoc.updatedAt,
+            count: voxelDoc.entries.length,
+            summary: voxelScene,
+          };
+        }
       }
+    } else if (cache) {
+      cache.voxel = undefined;
     }
-  } else if (cache) {
-    cache.voxel = undefined;
   }
   const snapshot: SnapshotResponse["snapshot"] = {
     inputQueueSupported: true,

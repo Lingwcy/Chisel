@@ -30,8 +30,28 @@ import type { ThreadMetadata } from "../../shared/threads.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startTitle } from "./title.ts";
 import { SkillsDoc } from "../skills/extension.ts";
-import { VoxelSceneDoc, summarizeSceneEntries } from "../../agent/extension/voxel/index.ts";
-import type { VoxelSceneSnapshot } from "../../shared/voxel.ts";
+import {
+  MAX_VOXEL_HISTORY,
+  VoxelSandbox,
+  VoxelSceneStoreDoc,
+  cloneCanvasSnapshot,
+  compressPackedBuffer,
+  decodeMinecraftBlueprint,
+  decompressPackedBuffer,
+  encodeLitematic,
+  encodeSpongeSchem,
+  evaluateStoreStatePacked,
+  mergePackedLayers,
+  pushCompactRevisionHistory,
+  readActiveVoxelStoreState,
+  seedStoreDocIfMigrated,
+  type BlueprintFormat,
+} from "../../agent/extension/voxel/index.ts";
+import {
+  packSceneEntries,
+  unpackVoxelBuffer,
+  type VoxelSceneSnapshot,
+} from "../../shared/voxel.ts";
 import type { OperationResult, RecoveryState } from "../../agent/protocol.ts";
 import { readOperation, readRecovery } from "./operations.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -111,6 +131,19 @@ export class ThreadService extends Context.Service<
       thinkingLevel: ThinkingLevel,
     ): Effect.Effect<OpenThread, ThreadError>;
     voxelScene(id: string): Effect.Effect<VoxelSceneSnapshot | null, ThreadError>;
+    exportVoxelBlueprint(
+      id: string,
+      format: BlueprintFormat,
+    ): Effect.Effect<
+      { bytes: Uint8Array; defaultFileName: string; voxelCount: number },
+      ThreadError
+    >;
+    importVoxelBlueprint(
+      id: string,
+      bytes: Uint8Array,
+      fileName: string,
+      clearFirst?: boolean,
+    ): Effect.Effect<VoxelSceneSnapshot, ThreadError>;
     subscribe(
       id: string,
       onSnapshot: Parameters<ObservationService["Service"]["subscribe"]>[1],
@@ -647,21 +680,136 @@ export class ThreadService extends Context.Service<
           Effect.gen(function* () {
             const runtime = yield* runtimeFor(id);
             return yield* adapter("无法读取体素场景", async () => {
-              const doc = await runtime.harness.snapshot(
-                VoxelSceneDoc,
+              const sandbox = new VoxelSandbox();
+              const { state } = await readActiveVoxelStoreState(
+                runtime.harness,
                 runtime.conversation.id,
+                sandbox,
                 BACKGROUND_CONTEXT,
               );
-              if (!doc || (doc.revision === 0 && doc.entries.length === 0)) return null;
+              if (!state || (state.revision === 0 && state.canvas.totalVoxels === 0)) return null;
+              const evaluated = evaluateStoreStatePacked(state, sandbox);
+              if (state.revision === 0 && evaluated.packed.count === 0) return null;
               return {
-                revision: doc.revision,
-                entries: doc.entries,
-                canvas: summarizeSceneEntries(doc.entries),
-                ...(doc.lastDescription ? { lastDescription: doc.lastDescription } : {}),
-                updatedAt: doc.updatedAt,
+                revision: state.revision,
+                entries: [],
+                packed: evaluated.packed,
+                canvas: evaluated.canvas,
+                ...(state.lastDescription ? { lastDescription: state.lastDescription } : {}),
+                updatedAt: state.updatedAt,
               };
             });
           }),
+        exportVoxelBlueprint: (id, format) =>
+          Effect.gen(function* () {
+            const thread = yield* get(id);
+            const runtime = yield* runtimeFor(id);
+            return yield* adapter("无法导出体素蓝图", async () => {
+              const sandbox = new VoxelSandbox();
+              const { state } = await readActiveVoxelStoreState(
+                runtime.harness,
+                runtime.conversation.id,
+                sandbox,
+                BACKGROUND_CONTEXT,
+              );
+              const evaluated = evaluateStoreStatePacked(state, sandbox);
+              if (evaluated.packed.count === 0) {
+                throw new CoreError({ code: "InvalidInput", message: "当前场景为空，无法导出蓝图" });
+              }
+              const entries = unpackVoxelBuffer(evaluated.packed);
+              const cleanTitle = (thread.title || "chisel-build")
+                .trim()
+                .replace(/[\\/:*?"<>|]+/g, "-")
+                .slice(0, 48);
+              const ext = format === "litematic" ? "litematic" : "schem";
+              const bytes =
+                format === "litematic"
+                  ? encodeLitematic(entries, {
+                      name: thread.title || "Chisel Blueprint",
+                      author: "Chisel",
+                      description: state?.lastDescription,
+                    })
+                  : encodeSpongeSchem(entries, {
+                      name: thread.title || "Chisel Build",
+                      author: "Chisel",
+                      description: state?.lastDescription,
+                    });
+              return {
+                bytes,
+                defaultFileName: `${cleanTitle || "chisel-build"}.${ext}`,
+                voxelCount: entries.length,
+              };
+            });
+          }),
+        importVoxelBlueprint: (id, bytes, fileName, clearFirst = false) =>
+          locked(
+            Effect.gen(function* () {
+              const runtime = yield* runtimeFor(id);
+              const now = DateTime.toEpochMillis(yield* DateTime.now);
+              return yield* adapter("无法导入体素蓝图", async () => {
+                const decoded = decodeMinecraftBlueprint(bytes, fileName);
+                const importedPacked = packSceneEntries(decoded.entries);
+                const sandbox = new VoxelSandbox();
+                const { migratedFromLegacy } = await readActiveVoxelStoreState(
+                  runtime.harness,
+                  runtime.conversation.id,
+                  sandbox,
+                  BACKGROUND_CONTEXT,
+                );
+                const description = `Imported ${decoded.format} "${decoded.name}" (${decoded.entries.length} blocks)`;
+                const next = await runtime.conversation.commit(async (tx) => {
+                  const doc = await tx.doc(VoxelSceneStoreDoc, runtime.conversation.id);
+                  seedStoreDocIfMigrated(doc, migratedFromLegacy);
+                  if (doc.revision > 0 || doc.canvas.totalVoxels > 0) {
+                    pushCompactRevisionHistory(
+                      doc,
+                      doc.lastDescription ?? "Previous state",
+                      doc.updatedAt || now,
+                      MAX_VOXEL_HISTORY,
+                    );
+                  }
+                  let nextPackedBase: string | undefined;
+                  if (clearFirst) {
+                    delete doc.modules;
+                    delete doc.moduleOrder;
+                    nextPackedBase = compressPackedBuffer(importedPacked);
+                  } else {
+                    const prevBase = decompressPackedBuffer(doc.packedBase);
+                    const mergedBase =
+                      prevBase.count > 0
+                        ? mergePackedLayers([prevBase, importedPacked])
+                        : importedPacked;
+                    nextPackedBase = compressPackedBuffer(mergedBase);
+                  }
+                  if (nextPackedBase) doc.packedBase = nextPackedBase;
+                  else delete doc.packedBase;
+
+                  const evaluated = evaluateStoreStatePacked(
+                    {
+                      packedBase: nextPackedBase,
+                      modules: doc.modules,
+                      moduleOrder: doc.moduleOrder,
+                    },
+                    sandbox,
+                  );
+                  doc.canvas = cloneCanvasSnapshot(evaluated.canvas);
+                  doc.revision += 1;
+                  doc.lastDescription = description;
+                  doc.updatedAt = now;
+                  return {
+                    revision: doc.revision,
+                    entries: [],
+                    packed: evaluated.packed,
+                    canvas: evaluated.canvas,
+                    lastDescription: doc.lastDescription,
+                    updatedAt: doc.updatedAt,
+                  };
+                }, BACKGROUND_CONTEXT);
+                for (const notify of runtime.changes) notify();
+                return next;
+              });
+            }),
+          ),
         subscribe: (id, onSnapshot, onError, path) =>
           Effect.gen(function* () {
             const runtime = yield* runtimeFor(id);

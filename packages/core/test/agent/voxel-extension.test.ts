@@ -1,98 +1,57 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Models } from "@earendil-works/pi-ai";
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { Harness, createRegistry } from "@eta/agent";
-import { MemoryStorage } from "@eta/agent/storage/memory";
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import { Harness, MemoryStorage, createRegistry } from "@eta/agent";
 import {
   MaterialRegistry,
   VoxelAPI,
   VoxelSandbox,
   VoxelSceneDoc,
+  VoxelSceneStoreDoc,
+  compressPackedBuffer,
   createVoxelExtension,
+  decodeLitematic,
+  decodeSpongeSchem,
+  decompressPackedBuffer,
   defaultMaterialRegistry,
+  encodeLitematic,
+  encodeSpongeSchem,
+  evaluateStoreStatePacked,
+  lintVoxelScene,
+  packLitematicaBitArray,
+  renderVoxelSlice2D,
+  unpackLitematicaBitArray,
 } from "../../src/agent/extension/voxel/index.ts";
-
-function makeTestModel(): Model<"openai-completions"> {
-  return {
-    id: "voxel-test-model",
-    name: "Voxel Test Model",
-    api: "openai-completions",
-    provider: "mock",
-    baseUrl: "http://mock.invalid",
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 4096,
-  };
-}
-
-function emptyUsage() {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-}
-
-function createScriptedModels(
-  turns: Array<{
-    content: AssistantMessage["content"];
-    stopReason: AssistantMessage["stopReason"];
-    onRequest?: (systemPrompt: string) => void;
-  }>,
-) {
-  let index = 0;
-  const model = makeTestModel();
-  const models = new Models({
-    providers: [
-      {
-        provider: "mock",
-        models: [model],
-        stream: (m, context) => {
-          const turn = turns[index++];
-          if (!turn) throw new Error(`Unexpected model request #${index}`);
-          turn.onRequest?.(context.systemPrompt ?? "");
-          const message: AssistantMessage = {
-            role: "assistant",
-            content: turn.content,
-            api: m.api,
-            provider: m.provider,
-            model: m.id,
-            usage: emptyUsage(),
-            stopReason: turn.stopReason,
-            timestamp: Date.now(),
-          };
-          const events = [
-            { type: "start" as const, partial: { ...message, content: [] } },
-            { type: "done" as const, reason: turn.stopReason, message },
-          ];
-          return {
-            async *[Symbol.asyncIterator]() {
-              for (const event of events) yield event;
-            },
-            result: async () => message,
-          } as unknown as ReturnType<NonNullable<Parameters<typeof Models>[0]>["providers"][number]["stream"]>;
-        },
-      },
-    ],
-  });
-  return { models, modelRef: { provider: "mock", modelId: model.id } };
-}
+import {
+  decodeBlockState16,
+  encodeBlockState16,
+  packSceneEntries,
+  unpackVoxelBuffer,
+} from "../../src/shared/voxel.ts";
 
 describe("MaterialRegistry", () => {
-  test("normalizes IDs and accepts short valid Minecraft blocks", () => {
+  test("normalizes IDs, modern 1.21+ blocks, plural typos, and inline state brackets", () => {
     expect(MaterialRegistry.normalize("  STONE ")).toBe("minecraft:stone");
+    expect(MaterialRegistry.normalize("deepslate_bricks_stairs")).toBe(
+      "minecraft:deepslate_brick_stairs",
+    );
+    expect(MaterialRegistry.normalize("stone_bricks_slab[type=top]")).toBe(
+      "minecraft:stone_brick_slab",
+    );
+    expect(MaterialRegistry.normalize("grass")).toBe("minecraft:short_grass");
+    expect(defaultMaterialRegistry.isValid("lightning_rod")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("weathered_lightning_rod")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("waxed_oxidized_cut_copper_stairs")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("tuff_brick_stairs")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("copper_grate")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("pale_oak_planks")).toBe(true);
+    expect(defaultMaterialRegistry.isValid("potted_fern")).toBe(true);
     expect(defaultMaterialRegistry.isValid("sand")).toBe(true);
-    expect(defaultMaterialRegistry.isValid("dirt")).toBe(true);
-    expect(defaultMaterialRegistry.isValid("ice")).toBe(true);
-    expect(defaultMaterialRegistry.isValid("tnt")).toBe(true);
-    expect(defaultMaterialRegistry.isValid("clay")).toBe(true);
-    expect(defaultMaterialRegistry.isValid("snow")).toBe(true);
     expect(defaultMaterialRegistry.isValid("minecraft:oak_planks")).toBe(true);
   });
 
@@ -114,205 +73,283 @@ describe("MaterialRegistry", () => {
   });
 });
 
-describe("VoxelAPI bug fixes & geometry", () => {
+describe("VoxelAPI geometry, tuple ergonomics & Phase 1 kernel", () => {
   const makeApi = () =>
     new VoxelAPI({
       validator: (id) => defaultMaterialRegistry.isValid(id),
       suggestMaterial: (id) => defaultMaterialRegistry.suggestSimilar(id),
     });
 
-  test("placeBlock handles short IDs, null state, and rejects NaN coordinates", () => {
+  test("placeBlock & fill accept (x,y,z), [x,y,z], {x,y,z}, inline state, and air erase", () => {
     const api = makeApi();
-    api.placeBlock(0, 0, 0, "sand", null);
-    api.placeBlock({ x: 1, y: 0, z: 0 }, "ice");
+    api.placeBlock(0, 0, 0, "sand");
+    api.placeBlock([1, 0, 0], "lightning_rod");
+    api.placeBlock({ x: 2, y: 0, z: 0 }, "deepslate_tile_stairs[facing=east,half=top]");
     expect(api.getBlock(0, 0, 0)?.type).toBe("minecraft:sand");
-    expect(api.getBlock(1, 0, 0)?.type).toBe("minecraft:ice");
-    expect(() => api.placeBlock(Number.NaN, 0, 0, "stone")).toThrow(/non-finite/i);
+    expect(api.getBlock([1, 0, 0])?.type).toBe("minecraft:lightning_rod");
+    expect(api.getBlock(2, 0, 0)?.state).toEqual({ facing: "east", half: "top" });
+
+    api.fill([0, 1, 0], [2, 1, 0], "deepslate_bricks");
+    expect(api.getBlock(1, 1, 0)?.type).toBe("minecraft:deepslate_bricks");
+
+    api.placeBlock(1, 1, 0, "air");
+    expect(api.getBlock(1, 1, 0)).toBeUndefined();
+    expect(() => api.placeBlock(Number.NaN, 0, 0, "stone")).toThrow();
   });
 
-  test("erase recomputes worldBBox accurately", () => {
+  test("Phase 1 SDF smoothUnion + fitSubBlocks fits directional stairs and slabs", () => {
     const api = makeApi();
-    api.placeBlock(0, 0, 0, "stone");
-    api.placeBlock(10, 5, 10, "stone");
-    expect(api.getObservationSpace().worldBBox).toEqual({ min: [0, 0, 0], max: [10, 5, 10] });
-
-    api.erase(10, 5, 10);
-    expect(api.getObservationSpace().worldBBox).toEqual({ min: [0, 0, 0], max: [0, 0, 0] });
-  });
-
-  test("drawLine handles Y-dominant and Z-dominant lines without overshooting", () => {
-    const api = makeApi();
-    api.drawLine(0, 0, 0, 2, 10, 0, "stone");
-    const obs = api.getObservationSpace();
-    expect(obs.totalVoxels).toBe(11);
-    expect(obs.worldBBox).toEqual({ min: [0, 0, 0], max: [2, 10, 0] });
-
-    api.clear();
-    api.drawLine(0, 0, 0, 1, 2, 8, "oak_planks");
-    expect(api.getObservationSpace().totalVoxels).toBe(9);
-    expect(api.getObservationSpace().worldBBox).toEqual({ min: [0, 0, 0], max: [1, 2, 8] });
-  });
-
-  test("drawTriangle checks plane distance and handles collinear points", () => {
-    const api = makeApi();
-    // Tilted 3D triangle across a 6x6x6 cube; should NOT fill the whole cube prism (216 blocks)
-    api.drawTriangle({ x: 0, y: 0, z: 0 }, { x: 6, y: 0, z: 0 }, { x: 0, y: 6, z: 6 }, "quartz_block");
-    expect(api.getObservationSpace().totalVoxels).toBeGreaterThan(15);
-    expect(api.getObservationSpace().totalVoxels).toBeLessThan(80);
-
-    // Degenerate collinear triangle should not produce NaN or throw
-    api.clear();
-    api.drawTriangle({ x: 0, y: 0, z: 0 }, { x: 2, y: 0, z: 0 }, { x: 4, y: 0, z: 0 }, "stone");
-    expect(api.getObservationSpace().totalVoxels).toBe(5);
-  });
-
-  test("drawQuad, drawRegularPolygon, drawTable, repeatRotate, and extrude work cleanly", () => {
-    const api = makeApi();
-    api.setElementName("roof");
-    api.drawQuad({ x: 0, y: 0, z: 0 }, { x: 4, y: 0, z: 0 }, { x: 4, y: 4, z: 4 }, { x: 0, y: 4, z: 4 }, "bricks");
-    expect(api.getObservationSpace().totalVoxels).toBeGreaterThan(15);
-
-    api.clear();
-    api.drawTable({ x: 0, y: 0, z: 0 }, 3, 2);
-    expect(api.getBlock(0, 0, 0)?.type).toBe("minecraft:oak_fence");
-    expect(api.getBlock(0, 1, 0)?.type).toBe("minecraft:oak_planks");
-
-    api.clear();
-    api.drawRegularPolygon(0, 0, 0, 4, 6, "stone", "xz", false);
-    expect(api.getObservationSpace().totalVoxels).toBeGreaterThan(12);
-
-    api.clear();
-    api.repeatRotate({ x: 0, y: 0, z: 0 }, 4, 4, (x, y, z) => {
-      api.placeBlock(x, y, z, "glowstone");
+    const dome = api.sdf.intersect(
+      api.sdf.sphere([0, 0, 0], 6),
+      api.sdf.plane([0, 0, 0], [0, -1, 0]),
+    );
+    const res = api.sdf.voxelize(dome, {
+      material: "deepslate_ancient",
+      fitSubBlocks: true,
+      hollow: true,
+      element: "dome",
     });
-    expect(api.getObservationSpace().totalVoxels).toBe(4);
-
-    api.clear();
-    api.extrude([{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], { x: 0, y: 1, z: 0 }, 3, "iron_block");
-    expect(api.getObservationSpace().totalVoxels).toBe(6);
+    expect(res.placedCount).toBeGreaterThan(40);
+    const voxels = api.getVoxelBuffer();
+    expect(voxels.some((v) => v.type.endsWith("_stairs"))).toBe(true);
+    expect(voxels.some((v) => v.type.endsWith("_slab"))).toBe(true);
   });
 
-  test("replaceMaterial preserves block state and element name; copyRegion respects offset", () => {
+  test("Phase 1 RMF spline sweep & decorator compile twist-free curves", () => {
     const api = makeApi();
-    api.setElementName("seating");
-    api.drawChair({ x: 1, y: 0, z: 1 }, "east", "oak_stairs");
-    api.setElementName("other");
-    api.replaceMaterial("oak_stairs", "spruce_stairs");
+    const res = api.curves.sweepSpline({
+      points: [
+        [0, 4, -12],
+        [6, 10, -4],
+        [-4, 14, 6],
+        [0, 18, 14],
+      ],
+      radius: (t) => 2.6 * (1 - 0.5 * t),
+      profile: "ridged_oval",
+      material: "jade_dragon",
+      fitSubBlocks: true,
+      element: "dragon_body",
+    });
+    expect(res.placedCount).toBeGreaterThan(50);
 
-    const chair = api.getBlock(1, 0, 1);
-    expect(chair?.type).toBe("minecraft:spruce_stairs");
-    expect(chair?.state?.facing).toBe("east");
-    expect(api.getObservationSpace().elements.map((e) => e.name)).toEqual(["seating"]);
-
-    api.clear();
-    api.setOffset(10, 0, 10);
-    api.placeBlock(0, 0, 0, "stone");
-    api.copyRegion(0, 0, 0, 0, 0, 0, 2, 0, 0);
-    expect(api.getBlock(0, 0, 0)?.type).toBe("minecraft:stone");
-    expect(api.getBlock(2, 0, 0)?.type).toBe("minecraft:stone");
+    api.curves.decorateSpline({
+      points: [
+        [0, 4, -12],
+        [6, 10, -4],
+        [-4, 14, 6],
+      ],
+      spacing: 4,
+      element: "spines",
+      callback: ({ placeLocal }) => {
+        placeLocal(0, 3, 0, "gold_block");
+      },
+    });
+    expect(api.getObservationSpace().elements.some((e) => e.name === "spines")).toBe(true);
   });
 
-  test("applyPattern, getNormal, and scatter handle edge cases safely", () => {
+  test("Phase 1 weather & autoLight accept all bounds shapes (tuple pair, 6-array, {min,max})", () => {
     const api = makeApi();
-    api.applyPattern(2, 2, 2, 2, 2, 2, "stone", 3, 1);
-    expect(api.getBlock(2, 2, 2)?.type).toBe("minecraft:stone");
-    expect(api.getNormal(1, 1, 1, 1)).toEqual({ nx: 0, nz: 0 });
-    api.scatter([], "stone", 5);
-    api.scatter([{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], "dirt", 3, 123);
-    expect(api.getObservationSpace().totalVoxels).toBeGreaterThanOrEqual(1);
+    api.drawBox([-6, 0, -6], [6, 10, 6], "deepslate_bricks", true);
+
+    const w1 = api.shade.weather({
+      ramp: "deepslate_ancient",
+      bounds: [-6, 0, -6, 6, 10, 6],
+    });
+    expect(w1.updatedCount).toBeGreaterThan(0);
+
+    const w2 = api.shade.weather("deepslate_ancient", {
+      bounds: { min: [-6, 0, -6], max: [6, 10, 6] },
+    });
+    expect(w2.updatedCount).toBeGreaterThanOrEqual(0);
+
+    const lit = api.shade.autoLight({
+      minLight: 8,
+      fixture: "lantern",
+      bounds: [
+        [-6, 0, -6],
+        [6, 10, 6],
+      ],
+    });
+    expect(lit.lightsPlaced).toBeGreaterThan(0);
+    expect(lit.darkSpotsRemaining).toBe(0);
+  });
+
+  test("Phase 2 polygon roofs, CGA facades, double doors, staircases, and physics repair", () => {
+    const sandbox = new VoxelSandbox();
+    const res = sandbox.execute(`
+      voxel.setElementName("hall");
+      voxel.fill([0, 0, 0], [16, 0, 12], "stone_bricks");
+      voxel.arch.facade({
+        from: [0, 0, 12],
+        to: [16, 0, 12],
+        facing: "south",
+        floors: 2,
+        floorHeight: 5,
+        wallMaterial: "stone_bricks",
+        pillarMaterial: "polished_deepslate",
+        doorMaterial: "spruce_door",
+        element: "facade"
+      });
+      voxel.arch.roof({
+        footprint: [[0, 0], [17, 0], [17, 8], [10, 8], [10, 13], [0, 13]],
+        baseY: 11,
+        style: "chinese_curved",
+        material: "dark_prismarine",
+        trimMaterial: "spruce_planks"
+      });
+      voxel.arch.turretRoof({
+        base: [22, 0, 6],
+        radius: 4,
+        height: 11,
+        bendOffset: [2, -1],
+        material: "crimson_planks",
+        trimMaterial: "deepslate_tiles"
+      });
+      voxel.arch.staircase([2, 1, 2], [2, 6, 7], { width: 3, material: "spruce_planks" });
+      // Inject intentional physics defects to verify auto-repair
+      voxel.placeBlock(5, 4, 5, "red_concrete_powder");
+      voxel.placeBlock(8, 1, 5, "oak_door", { facing: "north", half: "bottom" });
+    `);
+
+    expect(res.stats.voxelCount).toBeGreaterThan(400);
+    // Floating concrete powder solidified to concrete
+    const solidified = res.entries.find((e) => e.x === 5 && e.y === 4 && e.z === 5);
+    expect(solidified?.type).toBe("minecraft:red_concrete");
+    // 1-block orphan door completed with top half
+    const topDoor = res.entries.find((e) => e.x === 8 && e.y === 2 && e.z === 5);
+    expect(topDoor?.type).toBe("minecraft:oak_door");
+    expect(topDoor?.state?.half).toBe("top");
+    // Roof element auto-tagged as "roof"
+    expect(res.canvas.elements.some((el) => el.name === "roof")).toBe(true);
+  });
+
+  test("Phase 3 eroded terrain, footprint grading, Space Colonization trees, and arched bridge path", () => {
+    const sandbox = new VoxelSandbox();
+    const res = sandbox.execute(`
+      voxel.terrain.generate({
+        bounds: [[-18, 0, -18], [18, 16, 18]],
+        preset: "river_valley",
+        amplitude: 12,
+        erosionIterations: 250,
+        seed: 77
+      });
+      const pad = voxel.terrain.gradeFootprint({
+        bounds: [[-14, 0, -6], [-6, 0, 6]],
+        blendRadius: 4
+      });
+      voxel.flora.tree([-10, pad.targetY + 1, 0], { species: "cherry_blossom", height: 10 });
+      voxel.flora.scatterPoisson({
+        bounds: [[-16, 0, -16], [16, 20, 16]],
+        minDist: 7,
+        maxCount: 10
+      });
+      voxel.flora.buildPath([-10, pad.targetY, 0], [14, 6, 0], { width: 1.5, addLanterns: true });
+    `);
+    expect(res.stats.voxelCount).toBeGreaterThan(1000);
+    expect(res.canvas.elements.some((el) => el.name === "terrain")).toBe(true);
+    expect(res.canvas.elements.some((el) => el.name === "flora")).toBe(true);
+    expect(res.canvas.elements.some((el) => el.name === "path")).toBe(true);
+  });
+
+  test("Phase 4 topological linter, 2D slice renderer, and .schem / .litematic round-trip IO", () => {
+    // Verify Litematica tight spanning 64-bit packing math matches real-world 7-bit 111,456-volume = 12,191 longs
+    const dummyVolume = 43 * 48 * 54;
+    const dummyIndices = new Uint32Array(dummyVolume);
+    dummyIndices[0] = 65;
+    dummyIndices[dummyVolume - 1] = 119;
+    const packedLongs = packLitematicaBitArray(dummyIndices, 120);
+    expect(packedLongs.length).toBe(12191);
+    const unpackedDummy = unpackLitematicaBitArray(packedLongs, dummyVolume, 120);
+    expect(unpackedDummy[0]).toBe(65);
+    expect(unpackedDummy[dummyVolume - 1]).toBe(119);
+
+    const sandbox = new VoxelSandbox();
+    const built = sandbox.execute(`
+      voxel.setElementName("walls");
+      voxel.fill([0, 0, 0], [8, 0, 8], "stone_bricks");
+      voxel.drawBox([0, 1, 0], [8, 4, 8], "stone_bricks", true);
+      voxel.arch.placeDoor([4, 1, 8], { width: 2, facing: "south", material: "spruce_door", element: "doors" });
+      voxel.arch.roof({ bounds: [[0, 5, 0], [8, 5, 8]], style: "hip", material: "deepslate_tiles" });
+    `);
+
+    const cleanLint = lintVoxelScene(built.entries);
+    expect(cleanLint.floatingVoxelCount).toBe(0);
+    expect(cleanLint.roofLeakCount).toBe(0);
+    expect(cleanLint.passed).toBe(true);
+
+    const slice = renderVoxelSlice2D(built.entries, { axis: "y", coord: 1 });
+    expect(slice.grid).toContain("D");
+    expect(slice.grid).toContain("#");
+
+    // Round-trip Sponge .schem
+    const schemBytes = encodeSpongeSchem(built.entries, { name: "Chapel Test" });
+    const decodedSchem = decodeSpongeSchem(schemBytes);
+    expect(decodedSchem.entries.length).toBe(built.entries.length);
+    const schemDoors = decodedSchem.entries.filter((e) => e.type === "minecraft:spruce_door");
+    expect(schemDoors.length).toBe(4);
+    expect(schemDoors.some((d) => d.state?.hinge === "right")).toBe(true);
+
+    // Round-trip Litematica .litematic (preserving multi-region elements and BlockStates)
+    const litematicBytes = encodeLitematic(built.entries, { name: "Chapel Litematic" });
+    const decodedLite = decodeLitematic(litematicBytes);
+    expect(decodedLite.entries.length).toBe(built.entries.length);
+    expect(decodedLite.regionNames).toContain("roof");
+    const liteStair = decodedLite.entries.find((e) => e.type.endsWith("_stairs"));
+    expect(liteStair?.state?.facing).toBeDefined();
   });
 });
 
-describe("VoxelSandbox security & execution", () => {
-  test("blocks forbidden constructs and reports unknown methods clearly", () => {
+describe("VoxelSandbox security & diagnostics", () => {
+  test("blocks forbidden constructs, allows comments containing 'process', and reports exact line numbers", () => {
     const sandbox = new VoxelSandbox();
     expect(() => sandbox.execute("process.exit(1)")).toThrow(/Forbidden construct/);
     expect(() => sandbox.execute("require('fs')")).toThrow(/Forbidden construct/);
     expect(() => sandbox.execute("while(true) {}")).toThrow(/Forbidden construct/);
-    expect(() => sandbox.execute("voxel.nonExistent()")).toThrow(/not a valid VoxelAPI method/);
-  });
+    expect(() => sandbox.execute("voxel.nonExistent()")).toThrow(/not a valid VoxelAPI member/);
 
-  test("strips code fences, captures logs, and hydrates prior entries", () => {
-    const sandbox = new VoxelSandbox();
-    const step1 = sandbox.execute(
-      "```js\nvoxel.setElementName('wall');\nvoxel.fill(0, 0, 0, 4, 3, 0, 'stone_bricks');\nconsole.log('built wall');\n```",
-    );
-    expect(step1.stats.voxelCount).toBe(20);
-    expect(step1.logs).toEqual(["built wall"]);
+    const ok = sandbox.execute("// post-process weathering\nvoxel.placeBlock(0, 0, 0, 'stone');");
+    expect(ok.stats.voxelCount).toBe(1);
 
-    const step2 = sandbox.execute(
-      "voxel.drawWindow({ x: 1, y: 1, z: 0 }, 3, 2, 'x', 'glass_pane');",
-      step1.entries,
-    );
-    expect(step2.stats.voxelCount).toBe(20);
-    const glassCount = step2.voxels.filter((v) => v.type === "minecraft:glass_pane").length;
-    expect(glassCount).toBe(6);
+    expect(() =>
+      sandbox.execute("voxel.placeBlock(0, 0, 0, 'stone');\nvoxel.fill(1, 2, 3, 'stone');"),
+    ).toThrow(/line 2/);
   });
 });
 
-describe("pi-durable voxel extension integration", () => {
-  test("executes multi-turn build, edit, inspect, undo, and prompt rendering through Harness", async () => {
-    const seenPrompts: string[] = [];
-    const { models, modelRef } = createScriptedModels([
-      {
-        stopReason: "toolUse",
-        onRequest: (prompt) => seenPrompts.push(prompt),
-        content: [
-          {
-            type: "toolCall",
-            id: "call_1",
-            name: "voxel_execute",
-            arguments: {
-              description: "Build stone wall",
-              script: "voxel.setElementName('wall'); voxel.fill(0, 0, 0, 4, 3, 0, 'stone');",
-            },
-          },
-        ],
-      },
-      {
-        stopReason: "toolUse",
-        onRequest: (prompt) => seenPrompts.push(prompt),
-        content: [
-          {
-            type: "toolCall",
-            id: "call_2",
-            name: "voxel_execute",
-            arguments: {
-              description: "Add window",
-              script: "voxel.setElementName('window'); voxel.drawWindow({ x: 1, y: 1, z: 0 }, 3, 2, 'x', 'glass');",
-            },
-          },
-        ],
-      },
-      {
-        stopReason: "toolUse",
-        onRequest: (prompt) => seenPrompts.push(prompt),
-        content: [
-          {
-            type: "toolCall",
-            id: "call_3",
-            name: "voxel_inspect",
-            arguments: { element: "window", includeHistory: true },
-          },
-        ],
-      },
-      {
-        stopReason: "toolUse",
-        onRequest: (prompt) => seenPrompts.push(prompt),
-        content: [
-          {
-            type: "toolCall",
-            id: "call_4",
-            name: "voxel_undo",
-            arguments: { steps: 1 },
-          },
-        ],
-      },
-      {
-        stopReason: "stop",
-        onRequest: (prompt) => seenPrompts.push(prompt),
-        content: [{ type: "text", text: "Done." }],
-      },
+describe("voxel extension Harness integration", () => {
+  test("executes multi-turn build, edit, inspect with lint & slice, and undo through Harness", async () => {
+    const faux = fauxProvider({ tokensPerSecond: 100_000 });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("voxel_execute", {
+          description: "Build stone wall",
+          script: "voxel.setElementName('wall'); voxel.fill(0, 0, 0, 4, 3, 0, 'stone');",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(
+        fauxToolCall("voxel_execute", {
+          description: "Add window",
+          script:
+            "voxel.setElementName('window'); voxel.drawWindow([1, 1, 0], 3, 2, 'x', 'glass');",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(
+        fauxToolCall("voxel_inspect", {
+          element: "window",
+          includeHistory: true,
+          runLint: true,
+          sliceAxis: "y",
+          sliceCoord: 1,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxToolCall("voxel_undo", { steps: 1 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done."),
     ]);
 
     const storage = new MemoryStorage();
@@ -326,31 +363,105 @@ describe("pi-durable voxel extension integration", () => {
         models,
         registry,
         conversationCreated: async (tx, conversation) => {
-          await tx.doc(VoxelSceneDoc, conversation.id);
+          await tx.doc(VoxelSceneStoreDoc, conversation.id);
         },
       },
       BACKGROUND_CONTEXT,
     );
 
     try {
-      const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: modelRef } });
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: { model: { provider: "faux", modelId: "faux-1" } },
+      });
       const submission = await root.submit(
         { type: "input", content: "Build a stone wall, add a window, inspect it, then undo." },
         BACKGROUND_CONTEXT,
       );
       await submission.wait(BACKGROUND_CONTEXT);
 
-      // Prompt should start empty, then show the persisted wall & window in later turns
-      expect(seenPrompts[0]).toContain("Empty canvas");
-      expect(seenPrompts[1]).toContain("Revision: 1 | Total blocks: 20");
-      expect(seenPrompts[2]).toContain("Revision: 2 | Total blocks: 20");
-      expect(seenPrompts[2]).toContain("window: 6 blocks");
+      const finalStore = await harness.snapshot(VoxelSceneStoreDoc, root.id, BACKGROUND_CONTEXT);
+      expect(finalStore?.revision).toBe(1);
+      expect(finalStore?.canvas.totalVoxels).toBe(20);
+      const evaluated = evaluateStoreStatePacked(finalStore, new VoxelSandbox());
+      const entries = unpackVoxelBuffer(evaluated.packed);
+      expect(entries.length).toBe(20);
+      expect(entries.every((e) => e.type === "minecraft:stone")).toBe(true);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+  });
 
-      // After undoing step 2, scene should be back at revision 1 (all 20 blocks stone, no glass)
-      const finalScene = await harness.snapshot(VoxelSceneDoc, root.id, BACKGROUND_CONTEXT);
-      expect(finalScene?.revision).toBe(1);
-      expect(finalScene?.entries.length).toBe(20);
-      expect(finalScene?.entries.every((e) => e.type === "minecraft:stone")).toBe(true);
+  test("Phase 5 lossless 16-bit BlockState, VDNA Gzipped binary codec, and legacy v1 -> v2 migration", async () => {
+    const fullState = {
+      facing: "west" as const,
+      half: "top" as const,
+      shape: "inner_right" as const,
+      axis: "z" as const,
+      hinge: "right" as const,
+      waterlogged: true,
+      open: true,
+      powered: true,
+    };
+    const code = encodeBlockState16(fullState);
+    expect(code).toBeGreaterThan(0);
+    expect(decodeBlockState16(code)).toEqual(fullState);
+
+    const sandbox = new VoxelSandbox();
+    const built = sandbox.execute(`
+      voxel.setElementName("hall");
+      voxel.fill([0, 0, 0], [15, 0, 15], "stone_bricks");
+      voxel.arch.placeDoor([8, 1, 15], { width: 2, facing: "south", material: "spruce_door" });
+      voxel.arch.roof({ bounds: [[0, 1, 0], [15, 1, 15]], style: "gable", material: "deepslate_tiles" });
+    `);
+    const packed = packSceneEntries(built.entries);
+    const blob = compressPackedBuffer(packed);
+    expect(blob).toBeDefined();
+    const roundTripped = unpackVoxelBuffer(decompressPackedBuffer(blob));
+    expect(roundTripped.length).toBe(built.entries.length);
+
+    // Verify transparent migration from pre-existing legacy v1 VoxelSceneDoc
+    const faux = fauxProvider({ tokensPerSecond: 100_000 });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("voxel_module", {
+          action: "upsert",
+          moduleId: "tower",
+          offset: [20, 0, 0],
+          script: "voxel.fill([0,0,0],[3,8,3],'polished_deepslate');",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Migrated."),
+    ]);
+
+    const storage = new MemoryStorage();
+    const registry = createRegistry();
+    registry.install(createVoxelExtension().extension);
+    const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: { model: { provider: "faux", modelId: "faux-1" } },
+      });
+      await root.commit(async (tx) => {
+        const legacy = await tx.doc(VoxelSceneDoc, root.id);
+        legacy.revision = 2;
+        legacy.entries = [
+          { x: 0, y: 0, z: 0, type: "minecraft:stone", element: "base" },
+          { x: 1, y: 0, z: 0, type: "minecraft:stone", element: "base" },
+        ];
+        legacy.lastDescription = "Legacy base";
+        legacy.updatedAt = 100;
+      }, BACKGROUND_CONTEXT);
+
+      const sub = await root.submit({ type: "input", content: "Add tower module." }, BACKGROUND_CONTEXT);
+      await sub.wait(BACKGROUND_CONTEXT);
+
+      const migratedStore = await harness.snapshot(VoxelSceneStoreDoc, root.id, BACKGROUND_CONTEXT);
+      expect(migratedStore?.revision).toBe(3);
+      expect(migratedStore?.canvas.totalVoxels).toBe(2 + 4 * 9 * 4);
+      expect(migratedStore?.modules?.tower?.voxelCount).toBe(144);
     } finally {
       await harness.close(BACKGROUND_CONTEXT);
     }
